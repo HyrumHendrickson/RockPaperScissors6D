@@ -39,11 +39,11 @@ Always use `--release`; debug builds are far slower for the larger worlds.
 - The left panel sets dimension count, per-axis sizes, the role of each axis (X, Y, Z of the cube, or a slice axis), the fixed coordinates of slice axes, the rule, neighborhood, speed, and cut plane.
 - Size sliders apply when released, because a resize regenerates the world.
 - Worlds are capped at 64,000,000 padded cells (for example 384x384x384). The view draws at most 1,000,000 cubes and says so when it has to leave some out.
-- Step time grows with cell count. Very large worlds with the threshold rule and many neighbors are slow, so start with the random rule or a smaller neighborhood.
+- Step time grows with cell count. The threshold rule with all adjacent cells stays fast on large worlds in any dimension.
 
 ## How it works
 
-Each axis is stored with a one-cell mirrored border, so a neighbor lookup is a plain index offset with no modular arithmetic in the inner loop. Borders are refreshed after every step. The world is advanced in fixed 16,384-cell chunks, each with its own xorshift32 generator seeded in order from the world generator, which makes results reproducible regardless of how many threads execute the chunks. The threshold rule processes whole rows against each neighbor offset using small integer counters, which the compiler vectorizes.
+Each axis is stored with a one-cell mirrored border, so a neighbor lookup is a plain index offset with no modular arithmetic in the inner loop. Borders are refreshed after every step. The world is advanced in fixed 16,384-cell chunks, each with its own xorshift32 generator seeded in order from the world generator, which makes results reproducible regardless of how many threads execute the chunks. The threshold rule with all adjacent cells uses a separable box sum over cache-sized slabs: a cell is never its own predator, so the predator neighbor count equals the predator count in the surrounding `3^d` box, which costs two additions per axis. Other neighborhoods compare whole rows against each neighbor offset with small integer counters, which the compiler vectorizes.
 
 For display, the chosen three axes are gathered into a cube, culled to cells that expose at least one face, and drawn as instanced meshes.
 
@@ -53,13 +53,15 @@ Measured on a 2-thread machine with `cargo run --release --example bench` (milli
 
 | World | Rule | 1 thread | 2 threads |
 | --- | --- | --- | --- |
-| 3D 96x96x96, all 26 neighbors | random | 7.8 | 4.6 |
-| 4D 32x32x32x16, all 80 neighbors | random | 5.5 | 3.5 |
-| 4D 24x24x24x12, all 80 neighbors | threshold 40 | 2.6 | 1.7 |
-| 5D 16x16x16x12x8, faces | threshold 4 | 2.7 | 1.8 |
-| 6D 16x16x16x8x6x6, all 728 neighbors | threshold 40 | 155.4 | 73.4 |
-| 3D 256x256x256, all 26 neighbors | random | 162.3 | 84.5 |
-| 3D 384x384x384, faces | random | 465.6 | 222.6 |
+| 3D 96x96x96, all 26 neighbors | random | 8.3 | 5.6 |
+| 3D 256x256x256, all 26 neighbors | random | 154.0 | 81.1 |
+| 3D 256x256x256, all 26 neighbors | threshold 9 | 44.8 | 23.3 |
+| 4D 64x64x64x64, all 80 neighbors | threshold 25 | 51.1 | 28.1 |
+| 5D 24x24x24x24x24, all 242 neighbors | threshold 70 | 44.7 | 28.7 |
+| 6D 16x16x16x8x6x6, all 728 neighbors | threshold 40 | 23.8 | 18.2 |
+| 6D 14x14x14x14x14x36, all 728 neighbors | threshold 200 | 429.4 | 233.9 |
+
+The threshold rule with all adjacent cells uses a separable box sum, so its cost grows with the number of dimensions rather than with the neighbor count. Faces and faces-and-edges neighborhoods count neighbor by neighbor, which is cheap because they have few neighbors.
 
 Results vary with hardware.
 

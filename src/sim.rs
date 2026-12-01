@@ -11,6 +11,7 @@
 //! [`World::step`] instead of once per neighbor. With wrap-around off the border holds a wall value instead.
 
 use std::fmt;
+use std::ops::Add;
 use std::sync::Mutex;
 
 /// Smallest number of dimensions a world can have.
@@ -25,6 +26,10 @@ pub const MAX_PADDED_CELLS: usize = 64_000_000;
 const CHUNK_CELLS: usize = 16_384;
 /// Border value used when wrap-around is off. It is not a species, so it never beats anything.
 const WALL: u8 = 3;
+/// Cells per scratch buffer that the box-sum path aims for, so a slab stays in the cache.
+const BOX_SLAB_CELLS: usize = 2_000_000;
+/// The box-sum path handles the all-adjacent neighborhood from this many dimensions up.
+const BOX_MIN_DIMS: usize = 3;
 /// Rows at least this long use the vectorized threshold path.
 const VECTOR_MIN_ROW: usize = 8;
 
@@ -135,6 +140,30 @@ fn predator(species: u8) -> u8 {
     } else {
         species + 1
     }
+}
+
+/// Integer type that holds the count of cells in a `3^d` box.
+trait Counter: Copy + Default + Add<Output = Self> + From<u8> + PartialOrd + Send + Sync {
+    /// `value` in this type, or `None` if it is too large to ever be reached by a count.
+    fn from_threshold(value: u32) -> Option<Self>;
+}
+impl Counter for u8 {
+    fn from_threshold(value: u32) -> Option<Self> {
+        u8::try_from(value).ok()
+    }
+}
+impl Counter for u16 {
+    fn from_threshold(value: u32) -> Option<Self> {
+        u16::try_from(value).ok()
+    }
+}
+
+/// One unit of the box-sum path: a run of layers along the last axis, and where to write them.
+struct Slab<'a> {
+    /// Padded index of the first layer this slab computes.
+    first_layer: usize,
+    layers: usize,
+    out: &'a mut [u8],
 }
 
 /// A world of rock, paper and scissors cells.
@@ -378,6 +407,120 @@ impl World {
         }
     }
 
+    /// Threshold step for the all-adjacent neighborhood, computed with box sums.
+    ///
+    /// A cell never counts as its own predator, so the number of predator neighbors equals the
+    /// number of predator-species cells in the whole `3^d` box around it. That box sum is
+    /// separable: summing three cells along each axis in turn costs `2d` additions per cell
+    /// instead of `3^d - 1` comparisons. The world is cut into slabs of layers along the last
+    /// axis, so the scratch buffers stay small and in the cache. Returns the new species counts,
+    /// leaving the result in `self.next`.
+    fn step_box<T: Counter>(&mut self, threshold: u32) -> [u32; 3] {
+        let dims = self.dims();
+        let last = dims - 1;
+        let layer = self.strides[last];
+        let n_last = self.sizes[last];
+        let n0 = self.sizes[0];
+        let rows_per_layer = self.row_starts.len() / n_last;
+        let threads = self.threads.max(1);
+        let by_memory = (BOX_SLAB_CELLS / layer).saturating_sub(2).max(1);
+        let by_threads = n_last.div_ceil(threads * 2).max(1);
+        let k = by_memory.min(by_threads).min(n_last);
+
+        let (cells, strides, row_starts) = (&self.cells[..], &self.strides[..], &self.row_starts[..]);
+        let mut slabs: Vec<Slab> = Vec::with_capacity(n_last.div_ceil(k));
+        let mut rest: &mut [u8] = &mut self.next[layer..];
+        let mut first_layer = 1;
+        while first_layer <= n_last {
+            let layers = k.min(n_last + 1 - first_layer);
+            let (out, tail) = std::mem::take(&mut rest).split_at_mut(layers * layer);
+            rest = tail;
+            slabs.push(Slab { first_layer, layers, out });
+            first_layer += layers;
+        }
+        let scratch_len = (k + 2) * layer;
+        // A threshold above what the counter type can hold is never reached, so nothing converts.
+        let cutoff = T::from_threshold(threshold);
+
+        let run = |slabs: &Mutex<std::vec::IntoIter<Slab>>| -> [u32; 3] {
+            let mut counts = [0u32; 3];
+            let (mut a, mut b) = (vec![T::default(); scratch_len], vec![T::default(); scratch_len]);
+            loop {
+                let slab = slabs.lock().expect("a worker panicked").next();
+                let Some(Slab { first_layer, layers, out }) = slab else { break };
+                let lo = (first_layer - 1) * layer;
+                let len = (layers + 2) * layer;
+                let src = &cells[lo..lo + len];
+                out.copy_from_slice(&src[layer..layer + layers * layer]);
+                for species in 0..3u8 {
+                    // First axis: count matching cells straight from the cell data.
+                    let st = strides[0];
+                    let (prev, mid, next) = (&src[..len - 2 * st], &src[st..len - st], &src[2 * st..len]);
+                    for (((o, &p), &m), &n) in a[st..len - st].iter_mut().zip(prev).zip(mid).zip(next) {
+                        *o = T::from((p == species) as u8)
+                            + T::from((m == species) as u8)
+                            + T::from((n == species) as u8);
+                    }
+                    let (mut cur, mut other) = (&mut a, &mut b);
+                    for &st in strides.iter().take(dims).skip(1) {
+                        let (prev, mid, next) = (&cur[..len - 2 * st], &cur[st..len - st], &cur[2 * st..len]);
+                        for (((o, &p), &m), &n) in other[st..len - st].iter_mut().zip(prev).zip(mid).zip(next) {
+                            *o = p + m + n;
+                        }
+                        std::mem::swap(&mut cur, &mut other);
+                    }
+                    // Cells of the species this one beats become `species` when enough of it is nearby.
+                    let prey = (species + 2) % 3;
+                    let Some(cutoff) = cutoff else { continue };
+                    for l in 0..layers {
+                        let layer_rows = (first_layer - 1 + l) * rows_per_layer;
+                        for &start in &row_starts[layer_rows..layer_rows + rows_per_layer] {
+                            let j = start as usize - lo;
+                            let o = start as usize - first_layer * layer;
+                            let sources = &src[j..j + n0];
+                            let sums = &cur[j..j + n0];
+                            for ((dst, &cell), &sum) in out[o..o + n0].iter_mut().zip(sources).zip(sums) {
+                                let hit = (cell == prey) & (sum >= cutoff);
+                                *dst = if hit { species } else { *dst };
+                            }
+                        }
+                    }
+                }
+                for l in 0..layers {
+                    let layer_rows = (first_layer - 1 + l) * rows_per_layer;
+                    for &start in &row_starts[layer_rows..layer_rows + rows_per_layer] {
+                        let o = start as usize - first_layer * layer;
+                        let row = &out[o..o + n0];
+                        let rock = row.iter().filter(|&&v| v == 0).count() as u32;
+                        let paper = row.iter().filter(|&&v| v == 1).count() as u32;
+                        counts[0] += rock;
+                        counts[1] += paper;
+                        counts[2] += n0 as u32 - rock - paper;
+                    }
+                }
+            }
+            counts
+        };
+
+        let queue = Mutex::new(slabs.into_iter());
+        let workers = threads.min(n_last.div_ceil(k));
+        let mut counts = [0u32; 3];
+        if workers <= 1 {
+            counts = run(&queue);
+        } else {
+            let run = &run;
+            let queue = &queue;
+            let parts = std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..workers).map(|_| scope.spawn(move || run(queue))).collect();
+                handles.into_iter().map(|h| h.join().expect("a worker panicked")).collect::<Vec<_>>()
+            });
+            for part in parts {
+                counts.iter_mut().zip(part).for_each(|(t, p)| *t += p);
+            }
+        }
+        counts
+    }
+
     /// Advances one generation. Returns `true` if any species is now extinct.
     ///
     /// The rows of the world are split into fixed-size chunks that are computed on all available
@@ -385,6 +528,20 @@ impl World {
     /// world's generator in chunk order, so the outcome is the same for any number of threads.
     pub fn step(&mut self, rule: Rule) -> bool {
         self.sync_borders();
+        if let (Rule::Threshold { min_neighbors }, Neighborhood::All) = (rule, self.neighborhood) {
+            if self.dims() >= BOX_MIN_DIMS {
+                // Up to 5 dimensions a `3^d` box holds at most 243 cells, which fits in a byte.
+                let counts = if self.dims() <= 5 {
+                    self.step_box::<u8>(min_neighbors)
+                } else {
+                    self.step_box::<u16>(min_neighbors)
+                };
+                self.counts = counts;
+                self.generation += 1;
+                std::mem::swap(&mut self.cells, &mut self.next);
+                return counts.contains(&0);
+            }
+        }
         let n0 = self.sizes[0];
         let rows = self.row_starts.len();
         let rows_per_chunk = (CHUNK_CELLS / n0).max(1);
@@ -653,6 +810,65 @@ mod tests {
             snapshot(&w)
         };
         assert_eq!(run(), run());
+    }
+
+    /// Threshold step done the slow way: count predators over every neighbor offset in the padded storage.
+    fn reference_threshold(world: &World, min_neighbors: u32) -> Vec<u8> {
+        let mut before = world.clone();
+        before.sync_borders();
+        let mut out = before.cells.clone();
+        let n0 = before.sizes[0];
+        for &start in &before.row_starts {
+            let start = start as usize;
+            for (k, cell) in out[start..start + n0].iter_mut().enumerate() {
+                let i = start + k;
+                let pr = predator(before.cells[i]);
+                let c = before.deltas.iter().filter(|&&d| before.cells[(i as isize + d) as usize] == pr).count() as u32;
+                if c >= min_neighbors {
+                    *cell = pr;
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn box_sum_path_matches_the_neighbor_by_neighbor_count() {
+        // 3 to 5 dimensions use byte counters, 6 uses 16 bit counters; odd sizes exercise slab edges.
+        let cases: [&[usize]; 5] =
+            [&[9, 7, 6], &[6, 5, 4, 7], &[5, 4, 3, 4, 6], &[4, 3, 3, 3, 3, 5], &[3, 3, 3, 3, 3, 3]];
+        for sizes in cases {
+            for wrap in [true, false] {
+                for threads in [1, 3] {
+                    let mut w = World::new(sizes, Neighborhood::All, 77).unwrap();
+                    w.set_wrap(wrap);
+                    w.set_threads(threads);
+                    let max = w.neighbor_count() as u32;
+                    for threshold in [1, max / 6 + 1, max / 3, max / 2] {
+                        for _ in 0..2 {
+                            let expected = reference_threshold(&w, threshold);
+                            w.step(Rule::Threshold { min_neighbors: threshold });
+                            let n0 = w.sizes[0];
+                            for &start in &w.row_starts {
+                                let (a, b) = (start as usize, start as usize + n0);
+                                assert_eq!(
+                                    &w.cells[a..b],
+                                    &expected[a..b],
+                                    "{sizes:?} wrap {wrap} threshold {threshold}"
+                                );
+                            }
+                            let mut counts = [0u32; 3];
+                            for &start in &w.row_starts {
+                                for &v in &w.cells[start as usize..start as usize + n0] {
+                                    counts[v as usize] += 1;
+                                }
+                            }
+                            assert_eq!(w.counts(), counts);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

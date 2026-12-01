@@ -21,6 +21,7 @@ All four of fmt, clippy, test and a release build must pass before a change is c
 ## Architecture
 
 - `src/sim.rs`: `World` stores cells with a one-cell mirrored border per axis (`sync_borders`), so neighbors are index offsets. `step` is chunked (16,384 cells) with a per-chunk xorshift32 generator, so output depends only on the seed, never on thread count. Threshold rule has a vectorized row path.
+- Threshold rule with the all-adjacent neighborhood runs through `World::step_box` (separable box sums over slabs); the `box_sum_path_matches_the_neighbor_by_neighbor_count` test checks it against a per-neighbor reference, including wrap off.
 - `src/view.rs`: `ViewBuilder` turns a `World` and `ViewSpec` into cube instances (with exposed-face culling) and a 2D slice image.
 - `src/layout.rs`: `Layout` owns dimension count, sizes and axis roles; enforces `MAX_PADDED_CELLS`.
 - `src/app.rs`: `App` state, ticking (time-boxed to roughly 16 ms per frame) and the egui panel. No GL code here.

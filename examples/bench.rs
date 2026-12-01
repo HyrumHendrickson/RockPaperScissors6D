@@ -10,7 +10,7 @@ use rps6d::sim::{Neighborhood, Rule, World};
 use rps6d::view::{CutMode, ViewBuilder, ViewSpec};
 
 fn main() {
-    let cases: [(&str, &[usize], Neighborhood, Rule); 7] = [
+    let cases: [(&str, &[usize], Neighborhood, Rule); 11] = [
         (
             "3D 96^3, random rule, all 26 neighbors",
             &[96, 96, 96],
@@ -52,6 +52,30 @@ fn main() {
             &[384, 384, 384],
             Neighborhood::Faces,
             Rule::RandomNeighbor { win_chance: 0.5 },
+        ),
+        (
+            "3D 256^3, threshold 9 of 26 neighbors",
+            &[256, 256, 256],
+            Neighborhood::All,
+            Rule::Threshold { min_neighbors: 9 },
+        ),
+        (
+            "4D 64^4, threshold 25 of 80 neighbors",
+            &[64, 64, 64, 64],
+            Neighborhood::All,
+            Rule::Threshold { min_neighbors: 25 },
+        ),
+        (
+            "5D 24^5, threshold 70 of 242 neighbors",
+            &[24, 24, 24, 24, 24],
+            Neighborhood::All,
+            Rule::Threshold { min_neighbors: 70 },
+        ),
+        (
+            "6D 14^5x36, threshold 200 of 728 neighbors",
+            &[14, 14, 14, 14, 14, 36],
+            Neighborhood::All,
+            Rule::Threshold { min_neighbors: 200 },
         ),
     ];
     println!("{} hardware threads", std::thread::available_parallelism().map_or(1, |n| n.get()));
