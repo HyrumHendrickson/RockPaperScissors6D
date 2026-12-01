@@ -44,7 +44,7 @@ jobs:
             tar czf "$name.tar.gz" "$name"
           fi
           echo "ASSET=$name.${{ matrix.archive }}" >> "$GITHUB_ENV"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.target }}
           path: ${{ env.ASSET }}
