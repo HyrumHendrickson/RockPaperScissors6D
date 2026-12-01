@@ -1,0 +1,7 @@
+# Keep line endings identical on every platform, so patches and formatting checks behave.
+* text=auto eol=lf
+*.rs text eol=lf
+*.toml text eol=lf
+*.md text eol=lf
+*.yml text eol=lf
+*.png binary

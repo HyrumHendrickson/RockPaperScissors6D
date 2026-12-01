@@ -1,0 +1,298 @@
+//! Turns a 3D slice of a [`World`] into something drawable.
+//!
+//! The world has 3 to 6 dimensions. A [`ViewSpec`] picks three of them to be the cube's X, Y and
+//! Z, and holds every other dimension at a fixed coordinate. The cube can then be cut again:
+//! everything above a layer can be hidden, or only a single layer shown. Only cells that touch
+//! empty space are returned, because the rest of the cube is invisible anyway.
+
+use crate::sim::{World, MAX_DIMS};
+
+/// Display color of rock, paper and scissors, as linear-ish RGB in 0 to 1.
+pub const SPECIES_COLORS: [[f32; 3]; 3] = [[0.56, 0.60, 0.68], [0.94, 0.89, 0.69], [0.90, 0.28, 0.30]];
+
+/// How the cube is cut along [`ViewSpec::cut_axis`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CutMode {
+    /// Show every layer up to and including `cut_pos`.
+    CutAbove,
+    /// Show only layer `cut_pos`.
+    SingleLayer,
+    /// Show the whole cube.
+    WholeCube,
+}
+
+/// Which 3D slice of the world to look at.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ViewSpec {
+    /// World dimensions shown as the cube's X, Y and Z. They must be distinct.
+    pub axes: [usize; 3],
+    /// Coordinate (0 based) of every dimension that is not in `axes`. Indexed by world dimension.
+    pub fixed: [usize; MAX_DIMS],
+    /// Which cube axis (0 = X, 1 = Y, 2 = Z) the cut applies to.
+    pub cut_axis: usize,
+    /// How the cube is cut.
+    pub cut_mode: CutMode,
+    /// Layer used by the cut, counted from 1.
+    pub cut_pos: usize,
+    /// Whether rock, paper and scissors are drawn.
+    pub show: [bool; 3],
+}
+
+/// One cube to draw: its center, centered on the middle of the view, and its color.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Instance {
+    /// Center of the cube in world units, with the whole view centered on the origin.
+    pub position: [f32; 3],
+    /// RGB color in 0 to 1.
+    pub color: [f32; 3],
+}
+
+/// A 2D cross-section of the cube, as RGBA pixels, row by row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SliceImage {
+    /// Width in pixels (one per cell).
+    pub width: usize,
+    /// Height in pixels (one per cell).
+    pub height: usize,
+    /// `width * height * 4` bytes.
+    pub rgba: Vec<u8>,
+}
+
+/// Reusable buffers for building views without allocating every frame.
+#[derive(Default)]
+pub struct ViewBuilder {
+    cube: Vec<u8>,
+    mask: Vec<u8>,
+    size: [usize; 3],
+    instances: Vec<Instance>,
+}
+
+impl ViewBuilder {
+    /// Creates an empty builder.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Size of the cube built by the last [`ViewBuilder::build`] call.
+    pub fn size(&self) -> [usize; 3] {
+        self.size
+    }
+
+    /// Gathers the cube from `world` and returns the cubes that need drawing.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `spec.axes` are not three distinct dimensions of `world`.
+    pub fn build(&mut self, world: &World, spec: &ViewSpec) -> &[Instance] {
+        let [dx, dy, dz] = spec.axes;
+        assert!(dx != dy && dy != dz && dx != dz, "view axes must be distinct");
+        assert!(dx.max(dy).max(dz) < world.dims(), "view axis out of range");
+        let sizes = world.sizes();
+        let (sx, sy, sz) = (sizes[dx], sizes[dy], sizes[dz]);
+        self.size = [sx, sy, sz];
+
+        // Gather the cube out of the padded hypergrid.
+        let (cells, strides) = world.padded();
+        let mut base = strides[dx] + strides[dy] + strides[dz];
+        for d in (0..world.dims()).filter(|d| !spec.axes.contains(d)) {
+            base += (spec.fixed[d].min(sizes[d] - 1) + 1) * strides[d];
+        }
+        self.cube.clear();
+        self.cube.resize(sx * sy * sz, 0);
+        for z in 0..sz {
+            for y in 0..sy {
+                let row = base + y * strides[dy] + z * strides[dz];
+                let out = sx * (y + sy * z);
+                for (u, cell) in self.cube[out..out + sx].iter_mut().enumerate() {
+                    *cell = cells[row + u * strides[dx]];
+                }
+            }
+        }
+
+        // Mask of visible cells, padded by one empty cell so exposure tests never leave the array.
+        let (px, py) = (sx + 2, sy + 2);
+        let pxy = px * py;
+        let (mut x0, mut x1, mut y0, mut y1, mut z0, mut z1) = (1, sx, 1, sy, 1, sz);
+        if spec.cut_mode != CutMode::WholeCube {
+            let pos = spec.cut_pos.clamp(1, self.size[spec.cut_axis.min(2)]);
+            let lo = if spec.cut_mode == CutMode::CutAbove { 1 } else { pos };
+            match spec.cut_axis {
+                0 => (x0, x1) = (lo, pos),
+                1 => (y0, y1) = (lo, pos),
+                _ => (z0, z1) = (lo, pos),
+            }
+        }
+        self.mask.clear();
+        self.mask.resize(px * py * (sz + 2), 0);
+        for z in z0..=z1 {
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    let species = self.cube[(x - 1) + sx * ((y - 1) + sy * (z - 1))] as usize;
+                    self.mask[x + px * (y + py * z)] = spec.show[species] as u8;
+                }
+            }
+        }
+
+        // Keep only cells that touch empty space.
+        self.instances.clear();
+        let (hx, hy, hz) = ((sx as f32 - 1.0) / 2.0, (sy as f32 - 1.0) / 2.0, (sz as f32 - 1.0) / 2.0);
+        let m = &self.mask;
+        for z in z0..=z1 {
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    let i = x + px * (y + py * z);
+                    if m[i] == 0 {
+                        continue;
+                    }
+                    if m[i - 1] == 0
+                        || m[i + 1] == 0
+                        || m[i - px] == 0
+                        || m[i + px] == 0
+                        || m[i - pxy] == 0
+                        || m[i + pxy] == 0
+                    {
+                        let vi = (x - 1) + sx * ((y - 1) + sy * (z - 1));
+                        let shade = 0.92 + 0.16 * ((vi as u32).wrapping_mul(2_654_435_761) >> 29) as f32 / 7.0;
+                        let base = SPECIES_COLORS[self.cube[vi] as usize];
+                        self.instances.push(Instance {
+                            position: [(x - 1) as f32 - hx, (y - 1) as f32 - hy, (z - 1) as f32 - hz],
+                            color: [base[0] * shade, base[1] * shade, base[2] * shade],
+                        });
+                    }
+                }
+            }
+        }
+        &self.instances
+    }
+
+    /// One layer of the cube from the last [`ViewBuilder::build`] call, as an image.
+    ///
+    /// `axis` is the cube axis the layer is perpendicular to and `p` is the layer, counted from 0.
+    /// Axis 0 gives a Y by Z image, axis 1 an X by Z image and axis 2 an X by Y image. Hidden
+    /// species are drawn dark.
+    pub fn slice_image(&self, axis: usize, p: usize, show: [bool; 3]) -> SliceImage {
+        let [sx, sy, sz] = self.size;
+        let (w, h) = match axis {
+            0 => (sy, sz),
+            1 => (sx, sz),
+            _ => (sx, sy),
+        };
+        let p = p.min([sx, sy, sz][axis.min(2)].saturating_sub(1));
+        let mut rgba = vec![0u8; w * h * 4];
+        for v in 0..h {
+            for u in 0..w {
+                let (x, y, z) = match axis {
+                    0 => (p, u, v),
+                    1 => (u, p, v),
+                    _ => (u, v, p),
+                };
+                let s = self.cube[x + sx * (y + sy * z)] as usize;
+                let o = (u + w * v) * 4;
+                let px = if show[s] {
+                    let c = SPECIES_COLORS[s];
+                    [(c[0] * 255.0) as u8, (c[1] * 255.0) as u8, (c[2] * 255.0) as u8, 255]
+                } else {
+                    [22, 26, 36, 255]
+                };
+                rgba[o..o + 4].copy_from_slice(&px);
+            }
+        }
+        SliceImage { width: w, height: h, rgba }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sim::Neighborhood;
+
+    fn spec(axes: [usize; 3]) -> ViewSpec {
+        ViewSpec { axes, fixed: [0; MAX_DIMS], cut_axis: 1, cut_mode: CutMode::WholeCube, cut_pos: 1, show: [true; 3] }
+    }
+
+    fn world() -> World {
+        World::new(&[5, 6, 7, 3], Neighborhood::All, 42).unwrap()
+    }
+
+    #[test]
+    fn whole_cube_returns_only_the_shell() {
+        let w = World::new(&[5, 5, 5, 3], Neighborhood::All, 1).unwrap();
+        let mut b = ViewBuilder::new();
+        assert_eq!(b.build(&w, &spec([0, 1, 2])).len(), 5 * 5 * 5 - 3 * 3 * 3);
+        assert_eq!(b.size(), [5, 5, 5]);
+    }
+
+    #[test]
+    fn single_layer_and_first_layer_cut_show_one_layer() {
+        let w = world();
+        let mut b = ViewBuilder::new();
+        let mut s = spec([0, 1, 2]);
+        s.cut_mode = CutMode::SingleLayer;
+        s.cut_pos = 4;
+        assert_eq!(b.build(&w, &s).len(), 5 * 7); // one Y layer is X by Z
+        s.cut_mode = CutMode::CutAbove;
+        s.cut_pos = 1;
+        assert_eq!(b.build(&w, &s).len(), 5 * 7);
+        s.cut_pos = 2;
+        assert_eq!(b.build(&w, &s).len(), 5 * 7 * 2, "every cell of a two layer slab touches empty space");
+        s.cut_pos = 3;
+        assert_eq!(b.build(&w, &s).len(), 5 * 7 * 3 - 3 * 5, "three layers hide the middle layer's inner 3 x 5 cells");
+    }
+
+    #[test]
+    fn hiding_species_removes_their_cubes() {
+        let w = world();
+        let mut b = ViewBuilder::new();
+        let mut s = spec([0, 1, 2]);
+        s.show = [false; 3];
+        assert!(b.build(&w, &s).is_empty());
+        s.show = [true, false, false];
+        let n = b.build(&w, &s).len();
+        s.show = [true, true, true];
+        assert!(n < b.build(&w, &s).len());
+    }
+
+    #[test]
+    fn cube_matches_the_world_for_any_axis_choice() {
+        let w = world();
+        let mut b = ViewBuilder::new();
+        let mut s = spec([3, 1, 0]); // cube X = dim 4, Y = dim 2, Z = dim 1
+        s.fixed[2] = 5;
+        s.cut_mode = CutMode::SingleLayer;
+        s.cut_axis = 0;
+        s.cut_pos = 2;
+        b.build(&w, &s);
+        let img = b.slice_image(0, 1, [true; 3]); // Y by Z image of cube layer X = 2
+        assert_eq!((img.width, img.height), (6, 5));
+        for v in 0..5 {
+            for u in 0..6 {
+                let species = w.get(&[v, u, 5, 1]) as usize;
+                let o = (u + 6 * v) * 4;
+                let expected = SPECIES_COLORS[species];
+                assert_eq!(img.rgba[o], (expected[0] * 255.0) as u8, "pixel {u},{v}");
+                assert_eq!(img.rgba[o + 3], 255);
+            }
+        }
+    }
+
+    #[test]
+    fn slice_image_dimensions_follow_the_axis() {
+        let w = world();
+        let mut b = ViewBuilder::new();
+        b.build(&w, &spec([0, 1, 2]));
+        let dims = |a| {
+            let i = b.slice_image(a, 0, [true; 3]);
+            (i.width, i.height, i.rgba.len())
+        };
+        assert_eq!(dims(0), (6, 7, 6 * 7 * 4));
+        assert_eq!(dims(1), (5, 7, 5 * 7 * 4));
+        assert_eq!(dims(2), (5, 6, 5 * 6 * 4));
+    }
+
+    #[test]
+    #[should_panic(expected = "distinct")]
+    fn repeated_axes_are_rejected() {
+        let w = world();
+        ViewBuilder::new().build(&w, &spec([0, 0, 1]));
+    }
+}
