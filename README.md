@@ -6,8 +6,8 @@ A native desktop simulator of the cyclic rock-paper-scissors cellular automaton 
 
 ## Features
 
-- 3 to 6 dimensions, with an independent size (1 to 128) for each axis. The grid need not be a cube.
-- Periodic (wrapping) boundaries on every axis.
+- 3 to 6 dimensions, with an independent size (1 to 512) for each axis. The grid need not be a cube.
+- Periodic (wrapping) boundaries on every axis, which can be switched off for hard walls.
 - Always displays a 3D cube. For worlds above 3D, choose which three axes form the cube and fix the coordinates of the remaining axes, which selects the cube slice.
 - Cut the displayed cube with a plane (cut above, single layer, or whole cube), and view the cross-section as a 2D inset.
 - Two update rules:
@@ -38,7 +38,8 @@ Always use `--release`; debug builds are far slower for the larger worlds.
 - Drag in the 3D view to orbit, scroll to zoom.
 - The left panel sets dimension count, per-axis sizes, the role of each axis (X, Y, Z of the cube, or a slice axis), the fixed coordinates of slice axes, the rule, neighborhood, speed, and cut plane.
 - Size sliders apply when released, because a resize regenerates the world.
-- Worlds are capped at 6,000,000 padded cells to keep memory and step time bounded.
+- Worlds are capped at 64,000,000 padded cells (for example 384x384x384). The view draws at most 1,000,000 cubes and says so when it has to leave some out.
+- Step time grows with cell count. Very large worlds with the threshold rule and many neighbors are slow, so start with the random rule or a smaller neighborhood.
 
 ## How it works
 
@@ -56,7 +57,9 @@ Measured on a 2-thread machine with `cargo run --release --example bench` (milli
 | 4D 32x32x32x16, all 80 neighbors | random | 5.5 | 3.5 |
 | 4D 24x24x24x12, all 80 neighbors | threshold 40 | 2.6 | 1.7 |
 | 5D 16x16x16x12x8, faces | threshold 4 | 2.7 | 1.8 |
-| 6D 16x16x16x8x6x6, all 728 neighbors | threshold 40 | 153.9 | 102.9 |
+| 6D 16x16x16x8x6x6, all 728 neighbors | threshold 40 | 155.4 | 73.4 |
+| 3D 256x256x256, all 26 neighbors | random | 162.3 | 84.5 |
+| 3D 384x384x384, faces | random | 465.6 | 222.6 |
 
 Results vary with hardware.
 

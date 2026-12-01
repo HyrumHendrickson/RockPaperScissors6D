@@ -1,4 +1,4 @@
-//! Times the simulation step without opening a window.
+//! Times the simulation step and the view builder without opening a window.
 //!
 //! ```text
 //! cargo run --release --example bench
@@ -7,9 +7,10 @@
 use std::time::Instant;
 
 use rps6d::sim::{Neighborhood, Rule, World};
+use rps6d::view::{CutMode, ViewBuilder, ViewSpec};
 
 fn main() {
-    let cases: [(&str, &[usize], Neighborhood, Rule); 5] = [
+    let cases: [(&str, &[usize], Neighborhood, Rule); 7] = [
         (
             "3D 96^3, random rule, all 26 neighbors",
             &[96, 96, 96],
@@ -40,6 +41,18 @@ fn main() {
             Neighborhood::All,
             Rule::Threshold { min_neighbors: 40 },
         ),
+        (
+            "3D 256^3, random rule, all 26 neighbors",
+            &[256, 256, 256],
+            Neighborhood::All,
+            Rule::RandomNeighbor { win_chance: 0.5 },
+        ),
+        (
+            "3D 384^3, random rule, faces only",
+            &[384, 384, 384],
+            Neighborhood::Faces,
+            Rule::RandomNeighbor { win_chance: 0.5 },
+        ),
     ];
     println!("{} hardware threads", std::thread::available_parallelism().map_or(1, |n| n.get()));
     for (name, sizes, neighborhood, rule) in cases {
@@ -55,5 +68,32 @@ fn main() {
             let ms = start.elapsed().as_secs_f64() * 1000.0 / steps as f64;
             println!("{name:<56} {threads:>2} thread(s): {ms:>8.1} ms/step");
         }
+    }
+
+    println!();
+    let view_cases: [(&str, &[usize]); 3] = [
+        ("3D 128^3", &[128, 128, 128]),
+        ("3D 256^3", &[256, 256, 256]),
+        ("4D 64x64x64x8, cube of dims 1-3", &[64, 64, 64, 8]),
+    ];
+    for (name, sizes) in view_cases {
+        let world = World::new(sizes, Neighborhood::All, 1).expect("valid world");
+        let mut builder = ViewBuilder::new();
+        let spec = ViewSpec {
+            axes: [0, 1, 2],
+            fixed: [0; rps6d::sim::MAX_DIMS],
+            cut_axis: 1,
+            cut_mode: CutMode::WholeCube,
+            cut_pos: 1,
+            show: [true; 3],
+        };
+        builder.build(&world, &spec); // warm up
+        let start = Instant::now();
+        let mut n = 0;
+        for _ in 0..5 {
+            n = builder.build(&world, &spec).len();
+        }
+        let ms = start.elapsed().as_secs_f64() * 1000.0 / 5.0;
+        println!("view build {name:<34} {n:>9} cubes {ms:>8.1} ms");
     }
 }

@@ -9,7 +9,7 @@ use three_d::egui::{self, Color32, Stroke};
 
 use crate::layout::{Layout, Role};
 use crate::sim::{Neighborhood, Rule, World, MAX_DIMS, MAX_SIZE, MIN_DIMS};
-use crate::view::{CutMode, Instance, SliceImage, ViewBuilder, ViewSpec, SPECIES_COLORS};
+use crate::view::{CutMode, Instance, SliceImage, ViewBuilder, ViewSpec, MAX_INSTANCES, SPECIES_COLORS};
 
 /// Width of the control panel in points.
 pub const PANEL_WIDTH: f32 = 316.0;
@@ -44,6 +44,7 @@ pub struct App {
     win_chance: f32,
     threshold: u32,
     neighborhood: Neighborhood,
+    wrap: bool,
     speed: f32,
     playing: bool,
     step_clock_ms: f64,
@@ -96,6 +97,7 @@ impl App {
             rule_kind: RuleKind::RandomNeighbor,
             win_chance: 50.0,
             neighborhood,
+            wrap: true,
             speed: 10.0,
             playing: true,
             step_clock_ms: 0.0,
@@ -160,7 +162,10 @@ impl App {
             self.cut_pos,
             self.cube_size[self.cut_axis]
         );
-        self.builder.build(&self.world, &spec)
+        if self.builder.truncated() {
+            self.slice_caption.push_str(&format!("\nOnly the first {} cubes are drawn", group_digits(MAX_INSTANCES)));
+        }
+        self.builder.instances()
     }
 
     fn view_spec(&self) -> ViewSpec {
@@ -209,6 +214,7 @@ impl App {
     /// Builds a fresh world after the layout or neighborhood changed.
     fn rebuild_world(&mut self) {
         self.world = World::new(self.layout.sizes(), self.neighborhood, seed()).expect("layouts are always valid");
+        self.world.set_wrap(self.wrap);
         self.size_edit = [1; MAX_DIMS];
         self.size_edit[..self.layout.dims()].copy_from_slice(self.layout.sizes());
         self.threshold = self.threshold.clamp(1, self.world.neighbor_count() as u32);
@@ -314,7 +320,7 @@ impl App {
         ui.add_space(6.0);
         ui.label(
             egui::RichText::new(
-                "Drag to rotate, scroll to zoom. All dimensions wrap around. Only exposed cells are drawn.",
+                "Drag to rotate, scroll to zoom. Edges wrap unless turned off. Only exposed cells are drawn.",
             )
             .small()
             .weak(),
@@ -404,6 +410,12 @@ impl App {
             if self.neighborhood != before {
                 self.world.set_neighborhood(self.neighborhood);
                 self.threshold = self.threshold.clamp(1, self.world.neighbor_count() as u32);
+            }
+            ui.end_row();
+
+            ui.label("Edges");
+            if ui.checkbox(&mut self.wrap, "Wrap around").changed() {
+                self.world.set_wrap(self.wrap);
             }
             ui.end_row();
 

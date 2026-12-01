@@ -5,6 +5,8 @@
 //! everything above a layer can be hidden, or only a single layer shown. Only cells that touch
 //! empty space are returned, because the rest of the cube is invisible anyway.
 
+use std::sync::Mutex;
+
 use crate::sim::{World, MAX_DIMS};
 
 /// Display color of rock, paper and scissors, as linear-ish RGB in 0 to 1.
@@ -58,13 +60,53 @@ pub struct SliceImage {
     pub rgba: Vec<u8>,
 }
 
+/// Most cubes handed to the renderer. Beyond this the upload and draw cost dominates, so the
+/// remaining cubes are dropped and [`ViewBuilder::truncated`] reports it.
+pub const MAX_INSTANCES: usize = 1_000_000;
+
+/// Views smaller than this many cells are built on one thread, where spawning would cost more.
+const PARALLEL_MIN_CELLS: usize = 40_000;
+
+/// Runs `f` on every item, spread over `threads` scoped threads.
+fn for_each_parallel<T: Send>(items: Vec<T>, threads: usize, f: impl Fn(T) + Sync) {
+    let workers = threads.min(items.len());
+    if workers <= 1 {
+        items.into_iter().for_each(f);
+        return;
+    }
+    let queue = Mutex::new(items.into_iter());
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let item = queue.lock().expect("a worker panicked").next();
+                let Some(item) = item else { break };
+                f(item);
+            });
+        }
+    });
+}
+
 /// Reusable buffers for building views without allocating every frame.
-#[derive(Default)]
 pub struct ViewBuilder {
     cube: Vec<u8>,
     mask: Vec<u8>,
     size: [usize; 3],
     instances: Vec<Instance>,
+    limit: usize,
+    truncated: bool,
+}
+
+impl Default for ViewBuilder {
+    fn default() -> Self {
+        ViewBuilder {
+            cube: Vec::new(),
+            mask: Vec::new(),
+            size: [0; 3],
+            instances: Vec::new(),
+            limit: MAX_INSTANCES,
+            truncated: false,
+        }
+    }
 }
 
 impl ViewBuilder {
@@ -78,7 +120,26 @@ impl ViewBuilder {
         self.size
     }
 
+    /// The cubes found by the last [`ViewBuilder::build`] call.
+    pub fn instances(&self) -> &[Instance] {
+        &self.instances
+    }
+
+    /// Whether the last build hit the instance limit and left some visible cubes out.
+    pub fn truncated(&self) -> bool {
+        self.truncated
+    }
+
+    /// Changes the instance limit, [`MAX_INSTANCES`] by default.
+    pub fn set_instance_limit(&mut self, limit: usize) {
+        self.limit = limit;
+    }
+
     /// Gathers the cube from `world` and returns the cubes that need drawing.
+    ///
+    /// Only the part of the cube that the cut leaves visible is read from the world, and the work
+    /// is spread over all cores. Cells outside the cut are not refreshed, so
+    /// [`ViewBuilder::slice_image`] is only meaningful for the layer the cut selects.
     ///
     /// # Panics
     ///
@@ -90,28 +151,13 @@ impl ViewBuilder {
         let sizes = world.sizes();
         let (sx, sy, sz) = (sizes[dx], sizes[dy], sizes[dz]);
         self.size = [sx, sy, sz];
+        let threads = if sx * sy * sz < PARALLEL_MIN_CELLS {
+            1
+        } else {
+            std::thread::available_parallelism().map_or(1, |n| n.get())
+        };
 
-        // Gather the cube out of the padded hypergrid.
-        let (cells, strides) = world.padded();
-        let mut base = strides[dx] + strides[dy] + strides[dz];
-        for d in (0..world.dims()).filter(|d| !spec.axes.contains(d)) {
-            base += (spec.fixed[d].min(sizes[d] - 1) + 1) * strides[d];
-        }
-        self.cube.clear();
-        self.cube.resize(sx * sy * sz, 0);
-        for z in 0..sz {
-            for y in 0..sy {
-                let row = base + y * strides[dy] + z * strides[dz];
-                let out = sx * (y + sy * z);
-                for (u, cell) in self.cube[out..out + sx].iter_mut().enumerate() {
-                    *cell = cells[row + u * strides[dx]];
-                }
-            }
-        }
-
-        // Mask of visible cells, padded by one empty cell so exposure tests never leave the array.
-        let (px, py) = (sx + 2, sy + 2);
-        let pxy = px * py;
+        // The part of the cube that is shown, with 1 based inclusive bounds.
         let (mut x0, mut x1, mut y0, mut y1, mut z0, mut z1) = (1, sx, 1, sy, 1, sz);
         if spec.cut_mode != CutMode::WholeCube {
             let pos = spec.cut_pos.clamp(1, self.size[spec.cut_axis.min(2)]);
@@ -122,22 +168,48 @@ impl ViewBuilder {
                 _ => (z0, z1) = (lo, pos),
             }
         }
+
+        // Gather the shown cells out of the padded hypergrid and mark the visible ones in a mask,
+        // padded by one empty cell so exposure tests never leave the array. Layers of constant Z
+        // are independent, so each one is a unit of parallel work.
+        let (cells, strides) = world.padded();
+        let mut base = strides[dx] + strides[dy] + strides[dz];
+        for d in (0..world.dims()).filter(|d| !spec.axes.contains(d)) {
+            base += (spec.fixed[d].min(sizes[d] - 1) + 1) * strides[d];
+        }
+        let (px, py) = (sx + 2, sy + 2);
+        let pxy = px * py;
+        self.cube.resize(sx * sy * sz, 0);
         self.mask.clear();
-        self.mask.resize(px * py * (sz + 2), 0);
-        for z in z0..=z1 {
+        self.mask.resize(pxy * (sz + 2), 0);
+        let show = spec.show;
+        let layers: Vec<(usize, &mut [u8], &mut [u8])> = self
+            .cube
+            .chunks_mut(sx * sy)
+            .zip(self.mask.chunks_mut(pxy).skip(1))
+            .enumerate()
+            .skip(z0 - 1)
+            .take(z1 - z0 + 1)
+            .map(|(zi, (cube, mask))| (zi, cube, mask))
+            .collect();
+        for_each_parallel(layers, threads, |(zi, cube, mask)| {
+            let layer = base + zi * strides[dz];
             for y in y0..=y1 {
+                let row = layer + (y - 1) * strides[dy];
                 for x in x0..=x1 {
-                    let species = self.cube[(x - 1) + sx * ((y - 1) + sy * (z - 1))] as usize;
-                    self.mask[x + px * (y + py * z)] = spec.show[species] as u8;
+                    let species = cells[row + (x - 1) * strides[dx]];
+                    cube[(x - 1) + sx * (y - 1)] = species;
+                    mask[x + px * y] = show[species as usize] as u8;
                 }
             }
-        }
+        });
 
         // Keep only cells that touch empty space.
-        self.instances.clear();
         let (hx, hy, hz) = ((sx as f32 - 1.0) / 2.0, (sy as f32 - 1.0) / 2.0, (sz as f32 - 1.0) / 2.0);
-        let m = &self.mask;
-        for z in z0..=z1 {
+        let (m, cube) = (&self.mask, &self.cube);
+        let found: Mutex<Vec<(usize, Vec<Instance>)>> = Mutex::new(Vec::new());
+        for_each_parallel((z0..=z1).collect(), threads, |z| {
+            let mut out = Vec::new();
             for y in y0..=y1 {
                 for x in x0..=x1 {
                     let i = x + px * (y + py * z);
@@ -153,14 +225,29 @@ impl ViewBuilder {
                     {
                         let vi = (x - 1) + sx * ((y - 1) + sy * (z - 1));
                         let shade = 0.92 + 0.16 * ((vi as u32).wrapping_mul(2_654_435_761) >> 29) as f32 / 7.0;
-                        let base = SPECIES_COLORS[self.cube[vi] as usize];
-                        self.instances.push(Instance {
+                        let base = SPECIES_COLORS[cube[vi] as usize];
+                        out.push(Instance {
                             position: [(x - 1) as f32 - hx, (y - 1) as f32 - hy, (z - 1) as f32 - hz],
                             color: [base[0] * shade, base[1] * shade, base[2] * shade],
                         });
                     }
                 }
             }
+            found.lock().expect("a worker panicked").push((z, out));
+        });
+        let mut found = found.into_inner().expect("a worker panicked");
+        found.sort_unstable_by_key(|(z, _)| *z);
+
+        self.instances.clear();
+        self.truncated = false;
+        for (_, layer) in found {
+            let room = self.limit - self.instances.len();
+            if layer.len() > room {
+                self.instances.extend_from_slice(&layer[..room]);
+                self.truncated = true;
+                break;
+            }
+            self.instances.extend(layer);
         }
         &self.instances
     }
@@ -237,6 +324,54 @@ mod tests {
         assert_eq!(b.build(&w, &s).len(), 5 * 7 * 2, "every cell of a two layer slab touches empty space");
         s.cut_pos = 3;
         assert_eq!(b.build(&w, &s).len(), 5 * 7 * 3 - 3 * 5, "three layers hide the middle layer's inner 3 x 5 cells");
+    }
+
+    #[test]
+    fn instance_limit_truncates_and_reports_it() {
+        let w = World::new(&[6, 6, 6], Neighborhood::All, 3).unwrap();
+        let mut b = ViewBuilder::new();
+        let full = b.build(&w, &spec([0, 1, 2])).len();
+        assert!(!b.truncated());
+        b.set_instance_limit(10);
+        assert_eq!(b.build(&w, &spec([0, 1, 2])).len(), 10);
+        assert!(b.truncated());
+        b.set_instance_limit(full);
+        assert_eq!(b.build(&w, &spec([0, 1, 2])).len(), full);
+        assert!(!b.truncated());
+    }
+
+    #[test]
+    fn parallel_build_matches_the_serial_result() {
+        // 40x40x40 is above the parallel threshold; compare against a per-cell reference.
+        let w = World::new(&[40, 40, 40], Neighborhood::All, 9).unwrap();
+        let mut b = ViewBuilder::new();
+        let mut s = spec([0, 1, 2]);
+        s.show = [true, true, false];
+        let n = b.build(&w, &s).len();
+        let mut expected = 0;
+        let visible = |x: i32, y: i32, z: i32| {
+            (0..40).contains(&x)
+                && (0..40).contains(&y)
+                && (0..40).contains(&z)
+                && w.get(&[x as usize, y as usize, z as usize]) != 2
+        };
+        for z in 0..40 {
+            for y in 0..40 {
+                for x in 0..40 {
+                    if visible(x, y, z)
+                        && !(visible(x - 1, y, z)
+                            && visible(x + 1, y, z)
+                            && visible(x, y - 1, z)
+                            && visible(x, y + 1, z)
+                            && visible(x, y, z - 1)
+                            && visible(x, y, z + 1))
+                    {
+                        expected += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(n, expected);
     }
 
     #[test]

@@ -8,10 +8,9 @@
 //!
 //! Every axis is stored with a one-cell border that mirrors the opposite face. A neighbor lookup
 //! is then a plain index offset, and the wrap-around is paid for once per step in
-//! [`World::step`] instead of once per neighbor.
+//! [`World::step`] instead of once per neighbor. With wrap-around off the border holds a wall value instead.
 
 use std::fmt;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 /// Smallest number of dimensions a world can have.
@@ -19,11 +18,13 @@ pub const MIN_DIMS: usize = 3;
 /// Largest number of dimensions a world can have.
 pub const MAX_DIMS: usize = 6;
 /// Largest size of any single dimension.
-pub const MAX_SIZE: usize = 128;
+pub const MAX_SIZE: usize = 512;
 /// Upper bound on the padded cell count, which keeps memory use and step time sane.
-pub const MAX_PADDED_CELLS: usize = 6_000_000;
+pub const MAX_PADDED_CELLS: usize = 64_000_000;
 /// Cells handled by one unit of parallel work. Fixed, so results never depend on the thread count.
 const CHUNK_CELLS: usize = 16_384;
+/// Border value used when wrap-around is off. It is not a species, so it never beats anything.
+const WALL: u8 = 3;
 /// Rows at least this long use the vectorized threshold path.
 const VECTOR_MIN_ROW: usize = 8;
 
@@ -144,30 +145,26 @@ pub struct World {
     neighborhood: Neighborhood,
     cells: Vec<u8>,
     next: Vec<u8>,
-    /// Padded index of the first interior cell of every row along axis 0.
-    row_starts: Vec<usize>,
+    /// Padded index of the first interior cell of every row along axis 0. Padded indices always
+    /// fit in 32 bits ([`MAX_PADDED_CELLS`]), which halves the memory of these lists.
+    row_starts: Vec<u32>,
     /// For each axis, the padded indices whose border cell must be refreshed.
-    slabs: Vec<Vec<usize>>,
+    slabs: Vec<Vec<u32>>,
     deltas: Vec<isize>,
     rng: Rng,
+    wrap: bool,
     counts: [u32; 3],
     generation: u64,
     threads: usize,
 }
 
-/// Result of stepping one chunk of rows.
-struct ChunkResult {
-    values: Vec<u8>,
-    counts: [u32; 3],
-}
-
 /// Every combination of coordinates over `axes`, each running over `lo..=hi`, as padded indices.
-fn enum_bases(axes: &[usize], lo: &[usize], hi: &[usize], strides: &[usize]) -> Vec<usize> {
+fn enum_bases(axes: &[usize], lo: &[usize], hi: &[usize], strides: &[usize]) -> Vec<u32> {
     let count: usize = axes.iter().map(|&a| hi[a] - lo[a] + 1).product();
     let mut out = Vec::with_capacity(count);
     let mut c: Vec<usize> = axes.iter().map(|&a| lo[a]).collect();
     for _ in 0..count {
-        out.push(axes.iter().zip(&c).map(|(&a, &v)| v * strides[a]).sum());
+        out.push(axes.iter().zip(&c).map(|(&a, &v)| v * strides[a]).sum::<usize>() as u32);
         for j in 0..axes.len() {
             c[j] += 1;
             if c[j] <= hi[axes[j]] {
@@ -228,7 +225,7 @@ impl World {
         let lo = vec![1; dims];
         let hi = sizes.to_vec();
         let rest: Vec<usize> = (1..dims).collect();
-        let row_starts: Vec<usize> = enum_bases(&rest, &lo, &hi, &strides).into_iter().map(|b| b + 1).collect();
+        let row_starts: Vec<u32> = enum_bases(&rest, &lo, &hi, &strides).into_iter().map(|b| b + 1).collect();
 
         let mut slabs = Vec::with_capacity(dims);
         for ax in 0..dims {
@@ -257,6 +254,7 @@ impl World {
             slabs,
             deltas,
             rng: Rng::new(seed),
+            wrap: true,
             counts: [0; 3],
             generation: 0,
             threads: std::thread::available_parallelism().map_or(1, |n| n.get()),
@@ -290,6 +288,17 @@ impl World {
         self.deltas.len()
     }
 
+    /// Whether opposite faces of the world are connected (the default).
+    pub fn wrap(&self) -> bool {
+        self.wrap
+    }
+
+    /// Turns wrap-around on or off without touching any cell. Without it, the world is a box with
+    /// hard walls: cells at the edge simply have fewer neighbors.
+    pub fn set_wrap(&mut self, wrap: bool) {
+        self.wrap = wrap;
+    }
+
     /// Switches neighborhood without touching any cell.
     pub fn set_neighborhood(&mut self, neighborhood: Neighborhood) {
         self.neighborhood = neighborhood;
@@ -321,6 +330,7 @@ impl World {
         let n0 = self.sizes[0];
         let mut counts = [0u32; 3];
         for &start in &self.row_starts {
+            let start = start as usize;
             for cell in &mut self.cells[start..start + n0] {
                 let v = (((self.rng.next_24() as u64) * 3) >> 24) as u8;
                 *cell = v;
@@ -347,15 +357,23 @@ impl World {
         (&self.cells, &self.strides)
     }
 
-    /// Refreshes the mirrored border cells so that every interior neighbor lookup is in range.
+    /// Refreshes the border cells so that every interior neighbor lookup is in range. With wrap-around
+    /// they mirror the opposite face; without it they hold [`WALL`], which is nobody's predator.
     fn sync_borders(&mut self) {
+        let wrap = self.wrap;
         for (ax, slab) in self.slabs.iter().enumerate() {
             let st = self.strides[ax];
             let hi_off = self.sizes[ax] * st;
             let ghost_hi = (self.sizes[ax] + 1) * st;
             for &i in slab {
-                self.cells[i] = self.cells[i + hi_off];
-                self.cells[i + ghost_hi] = self.cells[i + st];
+                let i = i as usize;
+                if wrap {
+                    self.cells[i] = self.cells[i + hi_off];
+                    self.cells[i + ghost_hi] = self.cells[i + st];
+                } else {
+                    self.cells[i] = WALL;
+                    self.cells[i + ghost_hi] = WALL;
+                }
             }
         }
     }
@@ -381,14 +399,33 @@ impl World {
         let cells = &self.cells[..];
         let deltas = &self.deltas[..];
         let row_starts = &self.row_starts[..];
-        let work = |chunk: usize| -> ChunkResult {
+
+        // Cut the output buffer into one disjoint piece per chunk. Each piece starts at the first
+        // cell of the chunk's first row and ends at the last cell of its last row, so the workers
+        // write results in place and nothing has to be copied afterwards.
+        let mut jobs: Vec<(usize, usize, &mut [u8])> = Vec::with_capacity(chunks);
+        let mut rest: &mut [u8] = &mut self.next[..];
+        let mut consumed = 0;
+        for chunk in 0..chunks {
+            let rows_here = chunk * rows_per_chunk..((chunk + 1) * rows_per_chunk).min(rows);
+            let lo = row_starts[rows_here.start] as usize;
+            let hi = row_starts[rows_here.end - 1] as usize + n0;
+            let (_, tail) = std::mem::take(&mut rest).split_at_mut(lo - consumed);
+            let (mine, tail) = tail.split_at_mut(hi - lo);
+            rest = tail;
+            consumed = hi;
+            jobs.push((chunk, lo, mine));
+        }
+
+        let work = |(chunk, lo, out): (usize, usize, &mut [u8])| -> [u32; 3] {
             let range = chunk * rows_per_chunk..((chunk + 1) * rows_per_chunk).min(rows);
-            let mut values = Vec::with_capacity(range.len() * n0);
             let mut counts = [0u32; 3];
             let mut rng = Rng::new(seeds[chunk]);
             // Scratch rows for the vectorized threshold path.
             let (mut pred, mut cnt) = (vec![0u8; n0], vec![0u16; n0]);
             for &start in &row_starts[range] {
+                let start = start as usize;
+                let dst = &mut out[start - lo..start - lo + n0];
                 if is_threshold && n0 >= VECTOR_MIN_ROW {
                     // Compare a whole row against each neighbor offset in turn. Every inner loop
                     // runs over contiguous memory, which the compiler turns into SIMD code.
@@ -403,14 +440,15 @@ impl World {
                             *c += (nb == p) as u16;
                         }
                     }
-                    for ((&c, &p), &s) in cnt.iter().zip(&pred).zip(row) {
+                    for (((&c, &p), &s), o) in cnt.iter().zip(&pred).zip(row).zip(dst.iter_mut()) {
                         let v = if c as u32 >= threshold { p } else { s };
-                        values.push(v);
+                        *o = v;
                         counts[v as usize] += 1;
                     }
                     continue;
                 }
-                for i in start..start + n0 {
+                for (k, o) in dst.iter_mut().enumerate() {
+                    let i = start + k;
                     let s = cells[i];
                     let pr = predator(s);
                     let v = if is_threshold {
@@ -431,44 +469,45 @@ impl World {
                             s
                         }
                     };
-                    values.push(v);
+                    *o = v;
                     counts[v as usize] += 1;
                 }
             }
-            ChunkResult { values, counts }
+            counts
         };
 
         let workers = self.threads.min(chunks);
-        let results: Vec<ChunkResult> = if workers <= 1 {
-            (0..chunks).map(work).collect()
-        } else {
-            let next_chunk = AtomicUsize::new(0);
-            let slots: Mutex<Vec<Option<ChunkResult>>> = Mutex::new((0..chunks).map(|_| None).collect());
-            std::thread::scope(|scope| {
-                for _ in 0..workers {
-                    scope.spawn(|| loop {
-                        let chunk = next_chunk.fetch_add(1, Ordering::Relaxed);
-                        if chunk >= chunks {
-                            break;
-                        }
-                        let result = work(chunk);
-                        slots.lock().expect("a worker panicked")[chunk] = Some(result);
-                    });
-                }
-            });
-            slots.into_inner().expect("a worker panicked").into_iter().flatten().collect()
-        };
-
         let mut counts = [0u32; 3];
-        for (chunk, result) in results.iter().enumerate() {
-            for (r, row) in result.values.chunks_exact(n0).enumerate() {
-                let start = self.row_starts[chunk * rows_per_chunk + r];
-                self.next[start..start + n0].copy_from_slice(row);
+        if workers <= 1 {
+            for job in jobs {
+                let part = work(job);
+                counts.iter_mut().zip(part).for_each(|(t, p)| *t += p);
             }
-            for (total, &part) in counts.iter_mut().zip(&result.counts) {
-                *total += part;
+        } else {
+            let queue = Mutex::new(jobs.into_iter());
+            let work = &work;
+            let totals = std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..workers)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            let mut total = [0u32; 3];
+                            loop {
+                                let job = queue.lock().expect("a worker panicked").next();
+                                let Some(job) = job else { break };
+                                let part = work(job);
+                                total.iter_mut().zip(part).for_each(|(t, p)| *t += p);
+                            }
+                            total
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().expect("a worker panicked")).collect::<Vec<_>>()
+            });
+            for part in totals {
+                counts.iter_mut().zip(part).for_each(|(t, p)| *t += p);
             }
         }
+
         std::mem::swap(&mut self.cells, &mut self.next);
         self.counts = counts;
         self.generation += 1;
@@ -617,6 +656,33 @@ mod tests {
     }
 
     #[test]
+    fn turning_wrap_off_gives_edge_cells_fewer_neighbors() {
+        // Everything is paper except the corner, which is rock. Paper beats rock, and the corner has
+        // three face neighbors inside the world and three more through the wrap.
+        let build = |wrap: bool| {
+            let mut w = World::new(&[3, 3, 3], Neighborhood::Faces, 1).unwrap();
+            w.set_wrap(wrap);
+            for z in 0..3 {
+                for y in 0..3 {
+                    for x in 0..3 {
+                        let i = (x + 1) * w.strides[0] + (y + 1) * w.strides[1] + (z + 1) * w.strides[2];
+                        w.cells[i] = 1;
+                    }
+                }
+            }
+            let corner = w.strides[0] + w.strides[1] + w.strides[2];
+            w.cells[corner] = 0;
+            w.step(Rule::Threshold { min_neighbors: 6 });
+            (w.get(&[0, 0, 0]), w.get(&[1, 1, 1]), w.counts())
+        };
+        assert_eq!(build(true).0, 1, "wrapped corner sees six paper neighbors");
+        let (corner, center, counts) = build(false);
+        assert_eq!(corner, 0, "walled corner only has three neighbors");
+        assert_eq!(center, 1);
+        assert_eq!(counts.iter().sum::<u32>(), 27, "walls are never counted as cells");
+    }
+
+    #[test]
     fn result_does_not_depend_on_thread_count() {
         // Large enough to be split into several chunks.
         let sizes = [24usize, 20, 18, 6];
@@ -672,7 +738,7 @@ mod tests {
     fn rejects_bad_worlds() {
         assert_eq!(World::new(&[4, 4], Neighborhood::All, 1).unwrap_err(), WorldError::BadDimensionCount(2));
         assert_eq!(World::new(&[4, 0, 4], Neighborhood::All, 1).unwrap_err(), WorldError::BadSize(0));
-        assert_eq!(World::new(&[4, 129, 4], Neighborhood::All, 1).unwrap_err(), WorldError::BadSize(129));
-        assert!(matches!(World::new(&[128; 4], Neighborhood::All, 1), Err(WorldError::TooLarge(_))));
+        assert_eq!(World::new(&[4, 513, 4], Neighborhood::All, 1).unwrap_err(), WorldError::BadSize(513));
+        assert!(matches!(World::new(&[128; 5], Neighborhood::All, 1), Err(WorldError::TooLarge(_))));
     }
 }
