@@ -37,6 +37,8 @@ pub enum FrameError {
     Io(io::Error),
     /// The file is not a recording, or it is damaged.
     Corrupt(&'static str),
+    /// Re-running a saved run gave a different frame (0 based) than the one that was saved.
+    Diverged(usize),
 }
 
 impl fmt::Display for FrameError {
@@ -44,6 +46,11 @@ impl fmt::Display for FrameError {
         match self {
             FrameError::Io(e) => write!(f, "{e}"),
             FrameError::Corrupt(why) => write!(f, "not a usable recording: {why}"),
+            FrameError::Diverged(frame) => write!(
+                f,
+                "frame {} does not match what was saved; the run was made by a version or machine that steps differently",
+                frame + 1
+            ),
         }
     }
 }
@@ -225,7 +232,8 @@ impl Recording {
         Ok(())
     }
 
-    /// Writes the recording.
+    /// Writes the recording with every frame in it. The viewer saves with [`crate::replay::ReplayLog`]
+    /// instead, which is far smaller; this older layout is still read by the viewer.
     pub fn write_to(&self, w: &mut impl Write) -> io::Result<()> {
         w.write_all(MAGIC)?;
         w.write_all(&VERSION.to_le_bytes())?;

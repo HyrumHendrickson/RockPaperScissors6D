@@ -8,15 +8,16 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use three_d::egui::{self, Color32, Stroke};
 
 use crate::clusters::UNMEASURED;
-use crate::frames::{History, Recording, Sample};
+use crate::frames::{History, Sample};
 use crate::layout::{Layout, Role};
+use crate::replay::{Op, Params, ReplayLog};
 use crate::sim::{Neighborhood, Rule, World, MAX_DIMS, MAX_SIZE, MIN_DIMS};
 use crate::view::{CutMode, Instance, SliceImage, ViewBuilder, ViewSpec, MAX_INSTANCES, SPECIES_COLORS};
 
 mod session;
 
 pub use session::FileRequest;
-use session::{FillScope, Playback, DEFAULT_HISTORY_MB, DEFAULT_RECORD_MB};
+use session::{FillScope, Loading, Playback, DEFAULT_HISTORY_MB, DEFAULT_RECORD_MB};
 
 /// Width of the control panel in points.
 pub const PANEL_WIDTH: f32 = 316.0;
@@ -46,6 +47,12 @@ pub struct App {
     size_edit: [usize; MAX_DIMS],
     world: World,
     builder: ViewBuilder,
+    /// The seed the world was created or last randomized with.
+    seed: u32,
+    /// What the seed box shows.
+    seed_text: String,
+    /// True once the seed box was changed by hand, so Randomize uses what it says.
+    seed_edited: bool,
 
     rule_kind: RuleKind,
     win_chance: f32,
@@ -78,13 +85,15 @@ pub struct App {
     /// What the live graphs draw, newest last.
     samples: VecDeque<Sample>,
 
-    recorder: Option<Recording>,
+    recorder: Option<ReplayLog>,
     /// The latest finished recording, waiting to be saved.
-    finished: Option<Recording>,
+    finished: Option<ReplayLog>,
     record_every: u32,
     record_wait: u32,
     record_limit_mb: u32,
     playback: Option<Playback>,
+    /// A saved run that is being rebuilt, a little each frame.
+    loading: Option<Loading>,
     history_on: bool,
     history: History,
     history_limit_mb: u32,
@@ -117,7 +126,8 @@ impl App {
     pub fn new() -> Self {
         let layout = Layout::default();
         let neighborhood = Neighborhood::All;
-        let world = World::new(layout.sizes(), neighborhood, seed()).expect("the default layout is valid");
+        let first_seed = seed();
+        let world = World::new(layout.sizes(), neighborhood, first_seed).expect("the default layout is valid");
         let mut size_edit = [1; MAX_DIMS];
         size_edit[..layout.dims()].copy_from_slice(layout.sizes());
         let mut app = App {
@@ -126,6 +136,9 @@ impl App {
             threshold: (world.neighbor_count() / 2).max(1) as u32,
             world,
             builder: ViewBuilder::new(),
+            seed: first_seed,
+            seed_text: first_seed.to_string(),
+            seed_edited: false,
             rule_kind: RuleKind::RandomNeighbor,
             win_chance: 50.0,
             neighborhood,
@@ -154,6 +167,7 @@ impl App {
             record_wait: 0,
             record_limit_mb: DEFAULT_RECORD_MB,
             playback: None,
+            loading: None,
             history_on: false,
             history: History::new(DEFAULT_HISTORY_MB as usize * (1 << 20)),
             history_limit_mb: DEFAULT_HISTORY_MB,
@@ -248,10 +262,17 @@ impl App {
             self.world.pack(&mut b);
             b
         });
+        let params = self.params();
+        if let Some(log) = &mut self.recorder {
+            log.sync_params(params);
+        }
         let extinct = self.world.step(self.rule());
         if extinct && self.auto_reseed {
             self.world.randomize();
             self.samples.clear();
+        }
+        if let Some(log) = &mut self.recorder {
+            log.push_step();
         }
         if let Some(b) = before {
             self.remember(generation, &b);
@@ -264,21 +285,51 @@ impl App {
         self.dirty = true;
     }
 
+    /// Everything about a step that the settings decide.
+    fn params(&self) -> Params {
+        Params {
+            wrap: self.world.wrap(),
+            neighborhood: self.neighborhood,
+            rule: self.rule(),
+            auto_reseed: self.auto_reseed,
+        }
+    }
+
+    /// Shows `seed` in the seed box as the seed of the world.
+    fn set_seed(&mut self, seed: u32) {
+        self.seed = seed;
+        self.seed_text = seed.to_string();
+        self.seed_edited = false;
+    }
+
+    /// Randomizes the world. It uses the seed from the seed box if the box was edited (a blank box
+    /// asks for a random one), otherwise a new random seed. The seed used ends up in the box.
     fn randomize(&mut self) {
         if self.viewing() {
             return;
         }
+        let seed = if self.seed_edited && !self.seed_text.trim().is_empty() {
+            match self.seed_text.trim().parse::<u32>() {
+                Ok(s) => s,
+                Err(_) => {
+                    self.status = format!("A seed is a whole number from 0 to {}.", u32::MAX);
+                    return;
+                }
+            }
+        } else {
+            seed()
+        };
+        self.set_seed(seed);
         self.samples.clear();
-        self.edit(|w| {
-            w.reseed(seed());
-            w.randomize();
-        });
+        self.edit(Op::Randomize(seed));
     }
 
     /// Builds a fresh world after the layout or neighborhood changed.
     fn rebuild_world(&mut self) {
         self.stop_recording();
-        self.world = World::new(self.layout.sizes(), self.neighborhood, seed()).expect("layouts are always valid");
+        let new_seed = seed();
+        self.set_seed(new_seed);
+        self.world = World::new(self.layout.sizes(), self.neighborhood, new_seed).expect("layouts are always valid");
         self.world.set_wrap(self.wrap);
         self.size_edit = [1; MAX_DIMS];
         self.size_edit[..self.layout.dims()].copy_from_slice(self.layout.sizes());
@@ -293,6 +344,7 @@ impl App {
 
     /// Advances the simulation and the sweep by `elapsed_ms` of wall time.
     pub fn tick(&mut self, elapsed_ms: f64) {
+        self.advance_loading();
         if self.playing {
             let interval = 1000.0 / self.speed as f64;
             self.step_clock_ms += elapsed_ms;
@@ -379,6 +431,7 @@ impl App {
                 self.randomize();
             }
         });
+        self.seed_ui(ui);
         ui.add_space(4.0);
         self.species_ui(ui);
         self.graphs_ui(ui);
@@ -401,6 +454,35 @@ impl App {
             .small()
             .weak(),
         );
+    }
+
+    /// The seed box. Type a whole number and press Randomize (or Enter) to get that world again.
+    fn seed_ui(&mut self, ui: &mut egui::Ui) {
+        let viewing = self.viewing();
+        let invalid =
+            self.seed_edited && !self.seed_text.trim().is_empty() && self.seed_text.trim().parse::<u32>().is_err();
+        ui.horizontal(|ui| {
+            ui.label("Seed");
+            let mut edit = egui::TextEdit::singleline(&mut self.seed_text).desired_width(120.0).hint_text("random");
+            if invalid {
+                edit = edit.text_color(Color32::from_rgb(255, 110, 110));
+            }
+            let response = ui.add_enabled(!viewing, edit);
+            if response.changed() {
+                self.seed_edited = true;
+            }
+            if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                self.randomize();
+            }
+        });
+        let hint = if invalid {
+            "A seed is a whole number from 0 to 4294967295."
+        } else if self.seed_edited {
+            "Press Randomize to use this seed. Leave it blank for a random one."
+        } else {
+            "Randomize shows its seed here. Type one to repeat a world."
+        };
+        ui.label(egui::RichText::new(hint).small().weak());
     }
 
     fn species_ui(&mut self, ui: &mut egui::Ui) {
@@ -451,11 +533,16 @@ impl App {
         let total = self.world.cell_count() as f32;
         if self.show_counts_graph {
             ui.label(egui::RichText::new("Cells of each species").small().weak());
-            draw_chart(ui, &samples, at, |s, i| Some(s.counts[i]).map(|c| c as f32 / total * 1.5));
+            draw_chart(ui, &samples, at, false, |s, i| Some(s.counts[i]).map(|c| c as f32 / total * 1.5));
         }
         if self.show_regions_graph {
-            ui.label(egui::RichText::new("Largest connected region of each species").small().weak());
-            draw_chart(ui, &samples, at, |s, i| (s.regions[i] != UNMEASURED).then(|| s.regions[i] as f32 / total));
+            ui.label(
+                egui::RichText::new("Largest connected region of each species, as a share of all cells").small().weak(),
+            );
+            // The full height is 0% to 100% of the world, whatever the data does.
+            draw_chart(ui, &samples, at, true, |s, i| {
+                (s.regions[i] != UNMEASURED).then(|| s.regions[i] as f32 / total)
+            });
             match samples.iter().rev().find(|s| s.regions[0] != UNMEASURED) {
                 Some(s) => {
                     ui.label(
@@ -754,12 +841,34 @@ impl App {
 
 /// Draws one line per species. `value` gives a point's height as a fraction of the chart, or
 /// `None` where nothing was measured, which leaves a gap. `at` marks a position from 0 to 1.
-fn draw_chart(ui: &mut egui::Ui, samples: &[Sample], at: Option<f32>, value: impl Fn(&Sample, usize) -> Option<f32>) {
+/// With `percent_axis`, 0 is the bottom of the chart and 1 the top, and both are labeled 0% and 100%.
+fn draw_chart(
+    ui: &mut egui::Ui,
+    samples: &[Sample],
+    at: Option<f32>,
+    percent_axis: bool,
+    value: impl Fn(&Sample, usize) -> Option<f32>,
+) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 64.0), egui::Sense::hover());
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 4.0, Color32::from_rgb(17, 20, 28));
     let n = samples.len();
     let x_at = |t: f32| rect.left() + 2.0 + t * (rect.width() - 4.0);
+    if percent_axis {
+        let grid = Stroke::new(1.0_f32, Color32::from_rgb(40, 46, 62));
+        let font = egui::FontId::proportional(9.0);
+        let label = Color32::from_rgb(130, 140, 165);
+        for (frac, text) in [(0.0, "0%"), (0.5, "50%"), (1.0, "100%")] {
+            let y = rect.bottom() - 2.0 - frac * (rect.height() - 4.0);
+            painter.line_segment([egui::pos2(rect.left() + 2.0, y), egui::pos2(rect.right() - 2.0, y)], grid);
+            let (anchor, y) = match text {
+                "0%" => (egui::Align2::LEFT_BOTTOM, y - 1.0),
+                "100%" => (egui::Align2::LEFT_TOP, y + 1.0),
+                _ => (egui::Align2::LEFT_CENTER, y),
+            };
+            painter.text(egui::pos2(rect.left() + 4.0, y), anchor, text, font.clone(), label);
+        }
+    }
     for (s, c) in SPECIES_COLORS.iter().enumerate() {
         let color = Color32::from_rgb((c[0] * 255.0) as u8, (c[1] * 255.0) as u8, (c[2] * 255.0) as u8);
         let mut segment: Vec<egui::Pos2> = Vec::new();

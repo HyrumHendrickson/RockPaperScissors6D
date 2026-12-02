@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Seed box: Randomize now shows the seed it used, and a typed seed reproduces a world (and, with the same settings, the run after it). New worlds get a seed shown in the box too.
+- Saved runs are now a recipe instead of frames: seed, settings, a log of steps, edits and setting changes, and the counts and region sizes per frame, LZ4 compressed. 300 frames of the default world went from about 1.5 MB to about 2 KB. Opening rebuilds the frames in the background (progress bar, Cancel) and checks every frame's counts against the file; files from the earlier format still open. The Memory limit now caps what an opened run may use.
+- Files and the panel show all initial parameters: seed, world size, rule, neighborhood, wrap, reseed, record and region intervals, start (from seed or from a frame), version.
+- The largest-region graph is labeled 0%, 50% and 100%: the full height is 0 to 100% of all cells.
+- Scrolling the control panel no longer zooms the cube.
 - Graphs can be switched on and off. A new graph shows the largest connected region of each species (face adjacency, wrap-aware), optionally measured every N steps. Nothing is computed for a graph that is off.
 - Record a run (every N steps, with a memory limit) and save it to any folder (default: Downloads) as a `.rps6d` file; open a file from anywhere. A saved run holds every frame (2 bits per cell, XOR deltas, LZ4, keyframes every 64 frames) plus the counts and region sizes of each frame, so it plays at the chosen speed whatever the original step time was. Viewing supports the usual toggles, cuts, slices, graphs, scrubbing and stepping back.
 - Edit mode for a saved run: run the world live from the shown frame without touching the file; record and save again from there.

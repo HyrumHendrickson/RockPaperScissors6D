@@ -3,12 +3,14 @@
 //! These are more methods of [`App`]; they live here to keep `app.rs` readable.
 
 use std::fs::File;
-use std::io::{BufReader, BufWriter};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use super::*;
 use crate::clusters::{self, UNMEASURED};
 use crate::frames::{Cursor, Header, Recording, Sample, EXTENSION};
+use crate::replay::{self, Progress, Replayer, Setup};
 use crate::view;
 
 /// A saved run that is open in the viewer.
@@ -20,6 +22,16 @@ pub(super) struct Playback {
     /// When true the world runs live from the shown frame and the file is left alone.
     pub(super) edit: bool,
     pub(super) name: String,
+    /// The seed the run was made with, when the file says.
+    pub(super) seed: Option<u32>,
+    /// The settings the run was made with, as lines to show.
+    pub(super) info: Vec<String>,
+}
+
+/// A saved run whose frames are being rebuilt.
+pub(super) struct Loading {
+    replayer: Replayer,
+    name: String,
 }
 
 /// A file dialog to open. Dialogs must run outside the interface code, so the interface only asks.
@@ -60,15 +72,6 @@ impl App {
     /// The text shown under the recording controls.
     pub fn status(&self) -> &str {
         &self.status
-    }
-
-    fn header(&self) -> Header {
-        Header {
-            sizes: self.world.sizes().to_vec(),
-            wrap: self.world.wrap(),
-            neighborhood: self.neighborhood,
-            rule: self.rule(),
-        }
     }
 
     /// Makes the controls and the world use the settings of a run.
@@ -169,12 +172,13 @@ impl App {
         if self.viewing() || self.recorder.is_some() {
             return;
         }
-        let mut rec = Recording::new(self.header());
         let sample = self.make_sample(true);
         self.keep_sample_if_missing(sample);
-        self.world.pack(&mut self.packed);
-        rec.push(sample, &self.packed);
-        self.recorder = Some(rec);
+        let created = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let regions_every = if self.show_regions_graph { self.regions_every } else { 0 };
+        let params = self.params();
+        let setup = Setup::capture(&mut self.world, self.seed, params, self.record_every, regions_every, created);
+        self.recorder = Some(ReplayLog::new(setup, &sample));
         self.record_wait = 0;
         self.status = "Recording".to_string();
     }
@@ -198,12 +202,11 @@ impl App {
             }
         }
         self.record_wait = 0;
-        self.world.pack(&mut self.packed);
         let limit = self.record_limit_mb as usize * MB;
         let mut stop = false;
-        if let Some(rec) = &mut self.recorder {
-            rec.push(sample, &self.packed);
-            stop = rec.bytes() > limit;
+        if let Some(log) = &mut self.recorder {
+            log.push_frame(&sample);
+            stop = log.bytes() > limit;
         }
         if stop {
             self.stop_recording();
@@ -213,24 +216,23 @@ impl App {
 
     /// Ends the recording. It stays in memory until it is saved or another one replaces it.
     pub fn stop_recording(&mut self) {
-        if let Some(rec) = self.recorder.take() {
-            self.status = format!("Recorded {} frames ({:.1} MB).", rec.len(), rec.bytes() as f64 / MB as f64);
-            self.finished = Some(rec);
+        if let Some(log) = self.recorder.take() {
+            self.status = format!("Recorded {} frames, {} in a file.", log.len(), human_bytes(log.encode().len()));
+            self.finished = Some(log);
         }
     }
 
     /// Writes the finished (or still running) recording to `path`. A missing extension is added.
     pub fn save_recording_to(&mut self, path: &Path) -> Result<PathBuf, String> {
         self.stop_recording();
-        let Some(rec) = &self.finished else {
+        let Some(log) = &self.finished else {
             return Err("There is no recording to save.".to_string());
         };
         let path = if path.extension().is_none() { path.with_extension(EXTENSION) } else { path.to_path_buf() };
-        let result = File::create(&path)
-            .and_then(|f| rec.write_to(&mut BufWriter::new(f)))
-            .map_err(|e| format!("Could not save {}: {e}", path.display()));
+        let bytes = log.encode();
+        let result = std::fs::write(&path, &bytes).map_err(|e| format!("Could not save {}: {e}", path.display()));
         self.status = match &result {
-            Ok(()) => format!("Saved {}", path.display()),
+            Ok(()) => format!("Saved {} ({})", path.display(), human_bytes(bytes.len())),
             Err(e) => e.clone(),
         };
         result.map(|()| path)
@@ -243,9 +245,23 @@ impl App {
         let result = (|| {
             let file = File::open(path).map_err(|e| fail(&e))?;
             let len = file.metadata().map_err(|e| fail(&e))?.len();
-            let rec = Recording::read_from(&mut BufReader::new(file), len).map_err(|e| fail(&e))?;
+            let mut reader = BufReader::new(file);
             let name = path.file_name().map_or_else(|| "recording".to_string(), |n| n.to_string_lossy().into_owned());
-            self.load_playback(rec, name).map_err(|e| fail(&e))
+            let mut magic = [0u8; 8];
+            let newer = reader.read_exact(&mut magic).is_ok() && &magic == replay::MAGIC;
+            reader.seek(SeekFrom::Start(0)).map_err(|e| fail(&e))?;
+            if newer {
+                let log = replay::ReplayLog::read_from(&mut reader, len).map_err(|e| fail(&e))?;
+                self.start_loading(log, name).map_err(|e| fail(&e))
+            } else {
+                let rec = Recording::read_from(&mut reader, len).map_err(|e| fail(&e))?;
+                let info = header_lines(rec.header());
+                self.load_playback(rec, name).map_err(|e| fail(&e))?;
+                if let Some(p) = &mut self.playback {
+                    p.info = info;
+                }
+                Ok(())
+            }
         })();
         if let Err(e) = &result {
             self.status = e.clone();
@@ -271,12 +287,78 @@ impl App {
         self.sweep = Sweep::Off;
         self.cut_pos = usize::MAX;
         let frames = rec.len();
-        self.playback = Some(Playback { rec, cursor: Cursor::default(), index: 0, edit: false, name: name.clone() });
+        self.playback = Some(Playback {
+            rec,
+            cursor: Cursor::default(),
+            index: 0,
+            edit: false,
+            name: name.clone(),
+            seed: None,
+            info: Vec::new(),
+        });
         self.show_frame(0)?;
         self.playing = true;
         self.step_clock_ms = 0.0;
         self.status = format!("Opened {name}: {frames} frames.");
         Ok(())
+    }
+
+    /// Starts rebuilding the frames of a saved run. `tick` does the work a little at a time.
+    fn start_loading(&mut self, log: replay::ReplayLog, name: String) -> Result<(), String> {
+        let replayer = Replayer::new(log).map_err(|e| e.to_string())?;
+        self.status = format!("Opening {name}...");
+        self.loading = Some(Loading { replayer, name });
+        Ok(())
+    }
+
+    /// Gives the loading of a saved run about a frame's worth of time.
+    pub(super) fn advance_loading(&mut self) {
+        let Some(loading) = &mut self.loading else { return };
+        let limit = self.record_limit_mb as usize * MB;
+        match loading.replayer.advance(Duration::from_millis(12), limit) {
+            Ok(Progress::Running) => {}
+            Ok(progress) => self.finish_loading(progress == Progress::Full),
+            Err(e) => {
+                let name = std::mem::take(&mut loading.name);
+                self.loading = None;
+                self.status = format!("Could not open {name}: {e}");
+            }
+        }
+    }
+
+    /// Stops rebuilding a saved run and keeps nothing of it.
+    pub fn cancel_loading(&mut self) {
+        if let Some(l) = self.loading.take() {
+            self.status = format!("Stopped opening {}.", l.name);
+        }
+    }
+
+    /// True while a saved run is being rebuilt.
+    pub fn loading(&self) -> bool {
+        self.loading.is_some()
+    }
+
+    fn finish_loading(&mut self, truncated: bool) {
+        let Some(Loading { replayer, name }) = self.loading.take() else { return };
+        let total = replayer.frames_total();
+        let setup = replayer.log().setup().clone();
+        let changes = replayer.log().setting_changes();
+        let rec = replayer.finish();
+        let shown = rec.len();
+        if let Err(e) = self.load_playback(rec, name.clone()) {
+            self.status = format!("Could not open {name}: {e}");
+            return;
+        }
+        self.set_seed(setup.seed);
+        if let Some(p) = &mut self.playback {
+            p.seed = Some(setup.seed);
+            p.info = setup_lines(&setup, changes);
+        }
+        if truncated {
+            self.status = format!(
+                "Opened {name}: the first {shown} of {total} frames fit in the memory limit. Raise it and open the file again for the rest."
+            );
+        }
     }
 
     /// Puts frame `index` of the open run into the world.
@@ -380,15 +462,17 @@ impl App {
     // ---------- Editing ----------
 
     /// Runs `change` on the world, then fixes counts, graphs, history and the recording.
-    pub(super) fn edit(&mut self, change: impl FnOnce(&mut World)) {
+    pub(super) fn edit(&mut self, op: Op) {
         let generation = self.world.generation();
         let before = self.history_on.then(|| {
             let mut b = Vec::new();
             self.world.pack(&mut b);
             b
         });
-        change(&mut self.world);
-        self.world.recount();
+        op.apply_edit(&mut self.world);
+        if let Some(log) = &mut self.recorder {
+            log.push_edit(op);
+        }
         if let Some(b) = before {
             self.remember(generation, &b);
         }
@@ -454,7 +538,7 @@ impl App {
             lo_w[axes[a]] = lo[a];
             hi_w[axes[a]] = hi[a];
         }
-        self.edit(|w| w.fill_box(&lo_w, &hi_w, new));
+        self.edit(Op::Fill { lo: lo_w, hi: hi_w, species: new });
     }
 
     /// A click in the 3D view: the ray from the camera through the cursor, in cube coordinates.
@@ -502,7 +586,7 @@ impl App {
             let layer = self.cut_pos.clamp(1, self.cube_size[self.cut_axis].max(1)) - 1;
             (lo[axes[self.cut_axis]], hi[axes[self.cut_axis]]) = (layer, layer);
         }
-        self.edit(|w| w.fill_box(&lo, &hi, species));
+        self.edit(Op::Fill { lo, hi, species });
     }
 
     // ---------- File dialogs ----------
@@ -550,7 +634,7 @@ impl App {
                     self.stop_recording();
                 }
                 if let Some(r) = &self.recorder {
-                    ui.label(format!("{} frames, {:.1} MB", r.len(), r.bytes() as f64 / MB as f64));
+                    ui.label(format!("{} frames, {}", r.len(), human_bytes(r.bytes())));
                 }
             } else if ui.add_enabled(!viewing, egui::Button::new("Record")).clicked() {
                 self.start_recording();
@@ -564,7 +648,11 @@ impl App {
             );
             ui.end_row();
             ui.label("Memory limit");
-            ui.add(egui::Slider::new(&mut self.record_limit_mb, 16..=8192).suffix(" MB").logarithmic(true));
+            ui.add(egui::Slider::new(&mut self.record_limit_mb, 16..=8192).suffix(" MB").logarithmic(true))
+                .on_hover_text(
+                    "The most memory the frames of a saved run may use when it is opened. A file is far smaller \
+                     than that, because it holds the seed and a log of events, not the frames.",
+                );
             ui.end_row();
         });
         ui.horizontal(|ui| {
@@ -572,15 +660,38 @@ impl App {
             if ui.add_enabled(can_save, egui::Button::new("Save...")).clicked() {
                 self.request = Some(FileRequest::Save);
             }
-            if ui.button("Open...").clicked() {
+            if ui.add_enabled(self.loading.is_none(), egui::Button::new("Open...")).clicked() {
                 self.request = Some(FileRequest::Open);
             }
         });
+        if let Some(l) = &self.loading {
+            let (done, total) = (l.replayer.frames_done(), l.replayer.frames_total());
+            ui.add(egui::ProgressBar::new(done as f32 / total.max(1) as f32).text(format!(
+                "Opening {} / {} frames",
+                group_digits(done),
+                group_digits(total)
+            )));
+            if ui.button("Cancel").clicked() {
+                self.cancel_loading();
+            }
+        }
         if let Some(p) = &self.playback {
             let (name, len, edit) = (p.name.clone(), p.rec.len(), p.edit);
+            let (seed, info) = (p.seed, p.info.clone());
             let mut shown = p.index + 1;
             ui.add_space(4.0);
             ui.label(egui::RichText::new(format!("File: {name}")).strong());
+            egui::CollapsingHeader::new("Run settings").default_open(true).show(ui, |ui| {
+                for line in &info {
+                    ui.label(egui::RichText::new(line).small());
+                }
+                if let Some(seed) = seed {
+                    if ui.small_button("Use this seed in the seed box").clicked() {
+                        self.seed_text = seed.to_string();
+                        self.seed_edited = true;
+                    }
+                }
+            });
             if !edit {
                 ui.horizontal(|ui| {
                     ui.label("Frame");
@@ -653,6 +764,67 @@ impl App {
     }
 }
 
+/// A size in bytes as text.
+fn human_bytes(n: usize) -> String {
+    match n {
+        0..=1023 => format!("{n} bytes"),
+        1024..=1_048_575 => format!("{:.1} KB", n as f64 / 1024.0),
+        _ => format!("{:.1} MB", n as f64 / MB as f64),
+    }
+}
+
+fn rule_line(rule: Rule) -> String {
+    match rule {
+        Rule::RandomNeighbor { win_chance } => format!("Rule: random neighbor, win chance {}%", win_chance * 100.0),
+        Rule::Threshold { min_neighbors } => format!("Rule: threshold, {min_neighbors} neighbors"),
+    }
+}
+
+fn sizes_line(sizes: &[usize]) -> String {
+    let dims = sizes.len();
+    let list: Vec<String> = sizes.iter().map(|s| s.to_string()).collect();
+    format!("World: {dims}D, {}", list.join(" x "))
+}
+
+/// What the settings of a run look like in the panel.
+fn params_lines(sizes: &[usize], wrap: bool, neighborhood: Neighborhood, rule: Rule) -> Vec<String> {
+    vec![
+        sizes_line(sizes),
+        rule_line(rule),
+        format!("Neighbors: {}", neighborhood_label(neighborhood, sizes.len())),
+        format!("Edges: {}", if wrap { "wrap around" } else { "hard walls" }),
+    ]
+}
+
+/// The settings of a run read from an older file, which holds no seed.
+fn header_lines(h: &Header) -> Vec<String> {
+    let mut lines = params_lines(&h.sizes, h.wrap, h.neighborhood, h.rule);
+    lines.push("Seed: not stored in this older file".to_string());
+    lines
+}
+
+/// The settings of a run read from a file made by this version.
+fn setup_lines(s: &Setup, changes: usize) -> Vec<String> {
+    let p = &s.params;
+    let mut lines = vec![format!("Seed: {}", s.seed)];
+    lines.extend(params_lines(&s.sizes, p.wrap, p.neighborhood, p.rule));
+    lines.push(format!("Reseed when a species dies: {}", if p.auto_reseed { "on" } else { "off" }));
+    lines.push(format!("A frame every {} step{}", s.record_every, if s.record_every == 1 { "" } else { "s" }));
+    lines.push(match s.regions_every {
+        0 => "Largest regions: not measured".to_string(),
+        n => format!("Largest regions: measured every {n} step{}", if n == 1 { "" } else { "s" }),
+    });
+    lines.push(match s.start {
+        replay::Start::Seeded => "Started from the seed".to_string(),
+        replay::Start::Frame(_) => format!("Started from a saved frame at generation {}", s.generation),
+    });
+    if changes > 0 {
+        lines.push(format!("Settings changed {changes} time{} during the run", if changes == 1 { "" } else { "s" }));
+    }
+    lines.push(format!("Made with rps6d {}", s.app_version));
+    lines
+}
+
 fn timestamp() -> String {
     let secs = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
     secs.to_string()
@@ -676,6 +848,19 @@ mod tests {
 
     fn temp_file(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("rps6d-test-{}-{name}.{EXTENSION}", std::process::id()))
+    }
+
+    /// Opens a file and waits until its frames are rebuilt.
+    fn open_and_wait(app: &mut App, path: &Path) -> Result<(), String> {
+        app.open_file(path)?;
+        while app.loading() {
+            app.advance_loading();
+        }
+        if app.playback.is_some() {
+            Ok(())
+        } else {
+            Err(app.status().to_string())
+        }
     }
 
     #[test]
@@ -738,7 +923,7 @@ mod tests {
         app.save_recording_to(&path).unwrap();
 
         let mut viewer = App::new();
-        viewer.open_file(&path).unwrap();
+        open_and_wait(&mut viewer, &path).unwrap();
         std::fs::remove_file(&path).ok();
         assert!(viewer.viewing());
         assert_eq!(viewer.layout.sizes(), &[6, 5, 4, 3]);
@@ -764,7 +949,7 @@ mod tests {
         let path = temp_file("speed");
         app.save_recording_to(&path).unwrap();
         let mut viewer = App::new();
-        viewer.open_file(&path).unwrap();
+        open_and_wait(&mut viewer, &path).unwrap();
         std::fs::remove_file(&path).ok();
         viewer.speed = 10.0;
         viewer.tick(200.0);
@@ -776,6 +961,313 @@ mod tests {
         assert!(!viewer.history_on && viewer.can_go_back());
         viewer.go_back();
         assert_eq!(viewer.playback.as_ref().unwrap().index, 3);
+    }
+
+    /// Plays back a finished recording and returns every frame as plain cells.
+    fn frames_of(app: &mut App, name: &str) -> Vec<Vec<u8>> {
+        let path = temp_file(name);
+        app.save_recording_to(&path).unwrap();
+        let mut viewer = App::new();
+        open_and_wait(&mut viewer, &path).unwrap();
+        std::fs::remove_file(&path).ok();
+        let n = viewer.playback.as_ref().unwrap().rec.len();
+        (0..n)
+            .map(|t| {
+                viewer.show_frame(t).unwrap();
+                cells(&mut viewer)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_typed_seed_gives_the_same_world_every_time() {
+        let mut app = small_app();
+        app.seed_text = "12345".to_string();
+        app.seed_edited = true;
+        app.randomize();
+        assert_eq!(app.seed, 12345);
+        let first = cells(&mut app);
+        app.step_once();
+        app.step_once();
+        // Randomize without typing anything: a new seed, shown in the box.
+        app.randomize();
+        assert_ne!(app.seed, 12345);
+        assert_eq!(app.seed_text, app.seed.to_string());
+        assert!(!app.seed_edited);
+        assert_ne!(cells(&mut app), first);
+        // Typing the first seed again brings the first world back, and it then runs the same way.
+        app.seed_text = " 12345 ".to_string();
+        app.seed_edited = true;
+        app.randomize();
+        assert_eq!(cells(&mut app), first);
+        assert_eq!(app.world.generation(), 0);
+        let stepped = {
+            app.step_once();
+            cells(&mut app)
+        };
+        app.seed_text = "12345".to_string();
+        app.seed_edited = true;
+        app.randomize();
+        app.step_once();
+        assert_eq!(cells(&mut app), stepped);
+    }
+
+    #[test]
+    fn a_bad_seed_changes_nothing_and_a_blank_one_means_random() {
+        let mut app = small_app();
+        let before = cells(&mut app);
+        let seed = app.seed;
+        for bad in ["abc", "-1", "4294967296", "1.5"] {
+            app.seed_text = bad.to_string();
+            app.seed_edited = true;
+            app.randomize();
+            assert_eq!(cells(&mut app), before, "{bad}");
+            assert_eq!(app.seed, seed);
+            assert!(app.status().contains("whole number"));
+        }
+        app.seed_text = "   ".to_string();
+        app.randomize();
+        assert_ne!(app.seed, seed);
+        assert_eq!(app.seed_text, app.seed.to_string());
+        // The largest seed is a seed like any other.
+        app.seed_text = u32::MAX.to_string();
+        app.seed_edited = true;
+        app.randomize();
+        assert_eq!(app.seed, u32::MAX);
+    }
+
+    #[test]
+    fn a_new_world_gets_a_new_seed_in_the_box() {
+        let mut app = small_app();
+        assert_eq!(app.seed_text, app.seed.to_string());
+        let old = app.seed;
+        app.layout.set_shape(&[5, 5, 5, 2]);
+        app.rebuild_world();
+        assert_ne!(app.seed, old);
+        assert_eq!(app.seed_text, app.seed.to_string());
+    }
+
+    #[test]
+    fn a_saved_run_holds_its_seed_and_settings_and_is_tiny() {
+        let mut app = App::new();
+        app.playing = false;
+        app.show_regions_graph = true;
+        app.regions_every = 2;
+        app.record_every = 3;
+        app.win_chance = 35.0;
+        app.seed_text = "271828".to_string();
+        app.seed_edited = true;
+        app.randomize();
+        let first = cells(&mut app);
+        app.start_recording();
+        let mut truth = vec![first.clone()];
+        for i in 1..=60 {
+            app.step_once();
+            if i % 3 == 0 {
+                truth.push(cells(&mut app));
+            }
+        }
+        app.stop_recording();
+        let path = temp_file("seed");
+        app.save_recording_to(&path).unwrap();
+        let size = std::fs::metadata(&path).unwrap().len();
+        // The default world has 32,768 cells, which is 8 KB for a single frame in the older file type.
+        assert!(size < 1500, "{size} bytes");
+
+        let mut viewer = App::new();
+        open_and_wait(&mut viewer, &path).unwrap();
+        std::fs::remove_file(&path).ok();
+        let p = viewer.playback.as_ref().unwrap();
+        assert_eq!(p.seed, Some(271828));
+        assert_eq!(viewer.seed, 271828);
+        assert_eq!(viewer.seed_text, "271828");
+        let text = p.info.join("\n");
+        for expected in [
+            "Seed: 271828",
+            "16 x 16 x 16 x 8",
+            "win chance 35%",
+            "All adjacent (80)",
+            "wrap around",
+            "A frame every 3 steps",
+            "measured every 2 steps",
+            "Started from the seed",
+        ] {
+            assert!(text.contains(expected), "{expected:?} is missing from:\n{text}");
+        }
+        assert_eq!(p.rec.len(), truth.len());
+        for (t, expected) in truth.iter().enumerate() {
+            viewer.show_frame(t).unwrap();
+            assert_eq!(&cells(&mut viewer), expected, "frame {t}");
+        }
+        assert_eq!(viewer.world.generation(), 60);
+    }
+
+    #[test]
+    fn a_run_started_after_stepping_keeps_its_first_frame() {
+        let mut app = small_app();
+        for _ in 0..5 {
+            app.step_once();
+        }
+        let mut truth = vec![cells(&mut app)];
+        app.start_recording();
+        for _ in 0..4 {
+            app.step_once();
+            truth.push(cells(&mut app));
+        }
+        app.stop_recording();
+        assert!(matches!(app.finished.as_ref().unwrap().setup().start, crate::replay::Start::Frame(_)));
+        assert_eq!(frames_of(&mut app, "midrun"), truth);
+    }
+
+    #[test]
+    fn settings_and_edits_made_while_recording_are_replayed() {
+        let mut app = small_app();
+        app.build_view();
+        app.start_recording();
+        let mut truth = vec![cells(&mut app)];
+        let mut keep = |app: &mut App| truth.push(cells(app));
+        for i in 0..24 {
+            match i {
+                4 => {
+                    app.rule_kind = RuleKind::Threshold;
+                    app.threshold = 20;
+                }
+                8 => {
+                    app.neighborhood = Neighborhood::Faces;
+                    app.world.set_neighborhood(Neighborhood::Faces);
+                }
+                12 => {
+                    app.wrap = false;
+                    app.world.set_wrap(false);
+                }
+                14 => {
+                    app.rule_kind = RuleKind::RandomNeighbor;
+                    app.win_chance = 80.0;
+                }
+                18 => app.auto_reseed = false,
+                _ => {}
+            }
+            if i == 10 || i == 20 {
+                // Edits need the world paused.
+                app.fill(FillScope::Cube, 2);
+                keep(&mut app);
+                app.click_cube_cell([1, 1, 1], true);
+                keep(&mut app);
+                app.seed_text = "99".to_string();
+                app.seed_edited = true;
+                app.randomize();
+                keep(&mut app);
+            }
+            app.step_once();
+            keep(&mut app);
+        }
+        app.stop_recording();
+        let frames = frames_of(&mut app, "settings");
+        assert_eq!(frames.len(), truth.len());
+        assert_eq!(frames, truth);
+    }
+
+    #[test]
+    fn a_run_that_dies_out_and_reseeds_replays_exactly() {
+        let mut app = small_app();
+        app.layout.set_shape(&[3, 3, 3]);
+        app.rebuild_world();
+        app.playing = false;
+        app.win_chance = 100.0;
+        app.start_recording();
+        let mut truth = vec![cells(&mut app)];
+        let mut reseeds = 0;
+        for _ in 0..60 {
+            let before = app.world.generation();
+            app.step_once();
+            reseeds += (app.world.generation() <= before) as usize;
+            truth.push(cells(&mut app));
+        }
+        app.stop_recording();
+        assert!(reseeds > 0, "the world should have died out at least once");
+        assert_eq!(frames_of(&mut app, "reseed"), truth);
+    }
+
+    #[test]
+    fn a_run_longer_than_the_memory_limit_opens_as_far_as_it_fits() {
+        let mut app = small_app();
+        app.start_recording();
+        for _ in 0..200 {
+            app.step_once();
+        }
+        app.stop_recording();
+        let path = temp_file("limit");
+        app.save_recording_to(&path).unwrap();
+        let mut viewer = App::new();
+        viewer.record_limit_mb = 0;
+        open_and_wait(&mut viewer, &path).unwrap();
+        std::fs::remove_file(&path).ok();
+        let shown = viewer.playback.as_ref().unwrap().rec.len();
+        assert!((1..201).contains(&shown));
+        assert!(viewer.status().contains("memory limit"), "{}", viewer.status());
+    }
+
+    #[test]
+    fn opening_can_be_cancelled_and_a_file_from_a_different_simulation_is_refused() {
+        let mut app = small_app();
+        app.start_recording();
+        for _ in 0..30 {
+            app.step_once();
+        }
+        app.stop_recording();
+        let path = temp_file("cancel");
+        app.save_recording_to(&path).unwrap();
+        let mut viewer = App::new();
+        viewer.open_file(&path).unwrap();
+        assert!(viewer.loading());
+        viewer.cancel_loading();
+        assert!(!viewer.loading() && viewer.playback.is_none());
+        std::fs::remove_file(&path).ok();
+
+        // Change one rule number inside a valid file: the frames no longer match the saved counts.
+        let mut log = app.finished.clone().unwrap();
+        log.sync_params(Params {
+            wrap: true,
+            neighborhood: Neighborhood::All,
+            rule: Rule::Threshold { min_neighbors: 1 },
+            auto_reseed: true,
+        });
+        log.push_step();
+        let s = log_sample(&log);
+        log.push_frame(&s);
+        app.finished = Some(log);
+        let path = temp_file("diverge");
+        app.save_recording_to(&path).unwrap();
+        let mut viewer = App::new();
+        assert!(open_and_wait(&mut viewer, &path).is_err());
+        std::fs::remove_file(&path).ok();
+        assert!(viewer.status().contains("does not match"), "{}", viewer.status());
+        assert!(viewer.playback.is_none());
+    }
+
+    /// A made-up measurement that cannot match what the replay finds.
+    fn log_sample(log: &crate::replay::ReplayLog) -> Sample {
+        let cells: u32 = log.setup().sizes.iter().product::<usize>() as u32;
+        Sample::new(0, [cells, 0, 0])
+    }
+
+    #[test]
+    fn the_older_file_type_still_opens() {
+        let mut app = small_app();
+        app.start_recording();
+        for _ in 0..4 {
+            app.step_once();
+        }
+        app.stop_recording();
+        let rec = app.finished.as_ref().unwrap().replay().unwrap();
+        let path = temp_file("older");
+        rec.write_to(&mut std::fs::File::create(&path).unwrap()).unwrap();
+        let mut viewer = App::new();
+        open_and_wait(&mut viewer, &path).unwrap();
+        std::fs::remove_file(&path).ok();
+        let p = viewer.playback.as_ref().unwrap();
+        assert_eq!(p.rec.len(), 5);
+        assert!(p.seed.is_none() && p.info.join(" ").contains("older file"));
     }
 
     #[test]
@@ -797,7 +1289,7 @@ mod tests {
             app.step_once();
         }
         app.stop_recording();
-        let rec = app.finished.take().unwrap();
+        let rec = app.finished.take().unwrap().replay().unwrap();
         let mut truth = Cursor::default();
         rec.seek(&mut truth, 2).unwrap();
         let frame2 = truth.frame().to_vec();

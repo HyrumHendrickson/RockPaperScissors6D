@@ -185,6 +185,16 @@ impl Scene {
                 _ => {}
             }
         }
+        // The interface only claims a wheel event while it is dragging something, so scrolling the
+        // control panel would also zoom the cube. Claim it here whenever the pointer is over the interface.
+        if gui.context().egui_wants_pointer_input() {
+            for event in frame_input.events.iter_mut() {
+                match event {
+                    Event::MouseWheel { handled, .. } | Event::PinchGesture { handled, .. } => *handled = true,
+                    _ => {}
+                }
+            }
+        }
         self.control.handle_events(&mut self.camera, &mut frame_input.events);
         if app.auto_rotate && !self.dragging {
             self.camera.rotate_around_with_fixed_up(

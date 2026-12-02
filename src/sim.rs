@@ -335,6 +335,16 @@ impl World {
         self.rng = Rng::new(seed);
     }
 
+    /// The state of the generator. Together with the cells and the generation it fixes every later step.
+    pub fn rng_state(&self) -> u32 {
+        self.rng.0
+    }
+
+    /// Restores a state taken with [`World::rng_state`].
+    pub fn set_rng_state(&mut self, state: u32) {
+        self.rng = Rng::new(state);
+    }
+
     /// Fills the world with uniformly random species and resets the generation counter.
     pub fn randomize(&mut self) {
         let seed = self.rng.next_u32();

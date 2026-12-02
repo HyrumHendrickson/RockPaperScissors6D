@@ -16,7 +16,8 @@ A native desktop simulator of the cyclic rock-paper-scissors cellular automaton 
 - Three neighborhoods: faces only (2d), faces and edges, or all adjacent cells (3^d - 1, up to 728 in 6D).
 - Multithreaded stepping (rayon) with results independent of thread count for a given seed.
 - Graphs of population and of the largest connected region of each species, each switchable; a graph that is off costs nothing.
-- Record a run and save it to a `.rps6d` file, open it later from anywhere and play, scrub or step back through it at normal speed, with all the usual views and graphs. Edit mode runs a live world from any saved frame without changing the file.
+- A seed box: Randomize shows the seed it used, and typing a seed before Randomize gives that exact world again, and the same run after it.
+- Record a run and save it to a `.rps6d` file, open it later from anywhere and play, scrub or step back through it at normal speed, with all the usual views and graphs. A file holds the seed, the settings and a log of what happened rather than frames, so it is a few bytes per frame whatever the size of the world. Edit mode runs a live world from any saved frame without changing the file.
 - Pause and edit: fill the world, the current cube or the current layer with a species, or click cells (3D view or cross-section) to cycle them, with an adjustable block size.
 - Optional step-back history (off by default to save memory).
 - Sweep mode that animates the cut plane or a slice coordinate, auto-rotate, per-species visibility, live population chart, optional automatic reseed on extinction.
@@ -40,9 +41,10 @@ Always use `--release`; debug builds are far slower for the larger worlds.
 ## Using the application
 
 - Drag in the 3D view to orbit, scroll to zoom.
-- Recording: **Record** starts capturing the world (every N steps; it stops by itself at the memory limit), **Stop recording** ends it, **Save...** writes a `.rps6d` file (the dialog opens in Downloads), **Open...** loads one from anywhere. A saved run is stored compactly, at roughly a tenth of a byte or less per cell per frame for similar frames.
+- Recording: **Record** starts capturing the world (every N steps; it stops by itself at the memory limit), **Stop recording** ends it, **Save...** writes a `.rps6d` file (the dialog opens in Downloads), **Open...** loads one from anywhere. A saved run holds the seed, the starting settings, every later change of settings or edit, and the species counts and region sizes of each frame, about 6 to 10 bytes per frame (the more graphs are on, the more); 300 frames of the default world take around 2 KB, where storing the cells took 1.5 MB. Opening a file re-runs the simulation (with a progress bar and a Cancel button) and checks the counts of every frame against the saved ones, so a file made by a build that steps differently is refused instead of shown wrongly. If a run needs more memory than the Memory limit when rebuilt, the first frames that fit are opened. Files from the earlier full-frame format still open.
 - While a saved run is open its frames play at the speed setting; use the Frame slider, Step and Back to move. Rule, neighborhood and wrap show the saved settings and are locked. Turn on **Edit mode** to run the world live from the shown frame; the file is not changed, and you can record and save the new run. **Close file** returns to ordinary use.
 - Editing: pause, then use the Fill buttons (whole world, current cube, current layer) or click a cell. Left click cycles rock, paper, scissors; right click goes the other way. Click size is the side of the block changed, in cube cells, limited to the part of the cube the cut leaves visible.
+- The seed box under the buttons shows the seed of the current world. Type a whole number (0 to 4294967295) and press Randomize or Enter to get that world; leave the box as it is or blank and Randomize picks a new seed and shows it. The seed and all settings are saved in recordings and listed under Run settings when a file is open.
 - The largest-region graph runs a flood fill over the whole world and is much slower than a step on large worlds; use "Measure every" to thin it out, or leave it off.
 - Allow stepping back (Other) stores a compressed change per step so Back works on a live world; it is off by default and limited by the history setting.
 - The left panel sets dimension count, per-axis sizes, the role of each axis (X, Y, Z of the cube, or a slice axis), the fixed coordinates of slice axes, the rule, neighborhood, speed, and cut plane.
@@ -89,7 +91,8 @@ The project builds with `target-cpu=native` (see `.cargo/config.toml`), which le
 | `src/sim.rs` | World storage, borders, public simulation API |
 | `src/sim/kernel.rs` | Inner loops: box sums, neighbor counting, random generator |
 | `src/view.rs` | Slice extraction, culling, instance and 2D image generation |
-| `src/frames.rs` | Recording format, file reading and writing, step-back history |
+| `src/frames.rs` | Frames kept in memory for playback, the older full-frame file format, step-back history |
+| `src/replay.rs` | The saved-run format: seed, settings, event log, and the replayer that rebuilds frames from it |
 | `src/clusters.rs` | Largest connected region of each species |
 | `src/app/session.rs` | Recording, playback, edit mode, cell editing, file dialogs |
 | `src/layout.rs` | Dimension, size and axis-role bookkeeping |
