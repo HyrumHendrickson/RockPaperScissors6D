@@ -30,7 +30,7 @@ use crate::sim::{
 
 /// The first eight bytes of a file made by this module.
 pub const MAGIC: &[u8; 8] = b"RPS6DRPL";
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 const FIXED_BYTES: u64 = 8 + 4 + 8;
 /// Largest payload accepted, before compression.
 const MAX_PAYLOAD: u64 = 1 << 30;
@@ -49,6 +49,8 @@ pub struct Params {
     pub rule: Rule,
     /// Whether a world with an extinct species is randomized again.
     pub auto_reseed: bool,
+    /// Side of the random squares used by Randomize and by automatic reseeds; 1 is single cells.
+    pub block: usize,
 }
 
 /// What the cells were when the run began.
@@ -140,7 +142,8 @@ fn is_fresh(world: &mut World, seed: u32) -> bool {
     if world.generation() != 0 {
         return false;
     }
-    let Ok(mut probe) = World::with_species(world.sizes(), world.neighborhood(), seed, world.species()) else {
+    let Ok(mut probe) = World::with_blocks(world.sizes(), world.neighborhood(), seed, world.species(), world.block())
+    else {
         return false;
     };
     if probe.rng_state() != world.rng_state() {
@@ -171,6 +174,8 @@ pub enum Op {
     Wrap(bool),
     /// Automatic reseed was switched.
     AutoReseed(bool),
+    /// The side of the random squares was changed.
+    Block(usize),
 }
 
 impl Op {
@@ -243,7 +248,9 @@ impl ReplayLog {
     pub fn setting_changes(&self) -> usize {
         self.ops
             .iter()
-            .filter(|op| matches!(op, Op::Rule(_) | Op::Neighborhood(_) | Op::Wrap(_) | Op::AutoReseed(_)))
+            .filter(|op| {
+                matches!(op, Op::Rule(_) | Op::Neighborhood(_) | Op::Wrap(_) | Op::AutoReseed(_) | Op::Block(_))
+            })
             .count()
     }
 
@@ -305,6 +312,9 @@ impl ReplayLog {
         if now.auto_reseed != was.auto_reseed {
             changes.push(Op::AutoReseed(now.auto_reseed));
         }
+        if now.block != was.block {
+            changes.push(Op::Block(now.block));
+        }
         self.bytes += 6 * changes.len();
         self.ops.extend(changes);
         self.params = now;
@@ -360,6 +370,7 @@ impl ReplayLog {
         });
         put_rule(&mut o, s.params.rule);
         o.push(s.params.auto_reseed as u8);
+        put(&mut o, s.params.block as u64);
         put(&mut o, s.record_every as u64);
         put(&mut o, s.regions_every as u64);
         put(&mut o, self.len() as u64);
@@ -411,6 +422,10 @@ impl ReplayLog {
                 Op::AutoReseed(a) => {
                     ops.push(7);
                     ops.push(*a as u8);
+                }
+                Op::Block(b) => {
+                    ops.push(8);
+                    put(&mut ops, *b as u64);
                 }
             }
         }
@@ -505,6 +520,11 @@ impl ReplayLog {
         let neighborhood = c.neighborhood()?;
         let rule = c.rule()?;
         let auto_reseed = c.flag()?;
+        let block = if version >= 3 { c.varint()? } else { 1 };
+        if !(1..=MAX_SIZE as u64).contains(&block) {
+            return Err(FrameError::Corrupt("the random square size is out of range"));
+        }
+        let block = block as usize;
         let record_every = c.u32()?;
         let regions_every = c.u32()?;
         let frames = c.varint()?;
@@ -528,7 +548,7 @@ impl ReplayLog {
             seed,
             generation,
             rng,
-            params: Params { wrap, neighborhood, rule, auto_reseed },
+            params: Params { wrap, neighborhood, rule, auto_reseed, block },
             record_every,
             regions_every,
             start,
@@ -567,6 +587,13 @@ impl ReplayLog {
                 5 => Op::Neighborhood(o.neighborhood()?),
                 6 => Op::Wrap(o.flag()?),
                 7 => Op::AutoReseed(o.flag()?),
+                8 => {
+                    let b = o.varint()?;
+                    if !(1..=MAX_SIZE as u64).contains(&b) {
+                        return Err(FrameError::Corrupt("the random square size is out of range"));
+                    }
+                    Op::Block(b as usize)
+                }
                 _ => return Err(FrameError::Corrupt("unknown step in the log")),
             };
             ops.push(op);
@@ -738,9 +765,10 @@ impl Replayer {
     /// Sets up the starting world of `log`.
     pub fn new(log: ReplayLog) -> Result<Self, FrameError> {
         let s = &log.setup;
-        let mut world = World::with_species(&s.sizes, s.params.neighborhood, s.seed, s.species)
+        let mut world = World::with_blocks(&s.sizes, s.params.neighborhood, s.seed, s.species, s.params.block)
             .map_err(|_| FrameError::Corrupt("the world in this file cannot be created"))?;
         world.set_wrap(s.params.wrap);
+        world.set_block(s.params.block);
         match &s.start {
             Start::Seeded => {
                 if s.generation != 0 {
@@ -817,6 +845,10 @@ impl Replayer {
                         world.set_wrap(*w);
                     }
                     Op::AutoReseed(a) => params.auto_reseed = *a,
+                    Op::Block(b) => {
+                        params.block = *b;
+                        world.set_block(*b);
+                    }
                 }
             }
             if Instant::now() >= deadline {
@@ -841,7 +873,7 @@ mod tests {
     }
 
     fn params(rule: Rule) -> Params {
-        Params { wrap: true, neighborhood: Neighborhood::All, rule, auto_reseed: true }
+        Params { wrap: true, neighborhood: Neighborhood::All, rule, auto_reseed: true, block: 1 }
     }
 
     /// A live world and its log, driven the way the viewer drives them.
@@ -859,8 +891,9 @@ mod tests {
         }
 
         fn with_species(sizes: &[usize], seed: u32, params: Params, warm_up: usize, species: usize) -> Self {
-            let mut world = World::with_species(sizes, params.neighborhood, seed, species).unwrap();
+            let mut world = World::with_blocks(sizes, params.neighborhood, seed, species, params.block).unwrap();
             world.set_wrap(params.wrap);
+            world.set_block(params.block);
             for _ in 0..warm_up {
                 world.step(params.rule);
             }
@@ -881,6 +914,7 @@ mod tests {
             self.log.sync_params(self.params);
             self.world.set_neighborhood(self.params.neighborhood);
             self.world.set_wrap(self.params.wrap);
+            self.world.set_block(self.params.block);
             if self.world.step(self.params.rule) && self.params.auto_reseed {
                 self.world.randomize();
                 self.reseeds += 1;
@@ -982,6 +1016,50 @@ mod tests {
         let ops = live.log.bytes();
         live.log.push_edit(Op::Fill { lo: vec![0, 0, 0], hi: vec![1, 1, 1], species: 5 });
         assert_eq!(live.log.bytes(), ops);
+    }
+
+    #[test]
+    fn random_squares_replay_through_a_changed_size_edits_reseeds_and_a_file() {
+        for species in [3usize, 5] {
+            let mut p = params(Rule::RandomNeighbor { win_chance: 1.0 });
+            p.block = 2;
+            let mut live = Live::with_species(&[5, 4, 4], 21, p, 0, species);
+            assert_eq!(live.log.setup().start, Start::Seeded);
+            for i in 0..60 {
+                match i {
+                    10 => live.params.block = 3,
+                    20 => {
+                        live.params.block = 4;
+                        live.world.set_block(4);
+                        live.log.sync_params(live.params);
+                        live.edit(Op::Randomize(5));
+                    }
+                    40 => live.params.block = 1,
+                    _ => {}
+                }
+                live.step(true);
+            }
+            assert!(live.reseeds > 0, "the test needs at least one reseed");
+            live.check(&live.log.replay().unwrap());
+            let mut bytes = Vec::new();
+            live.log.write_to(&mut bytes).unwrap();
+            let back = ReplayLog::read_from(&mut &bytes[..], bytes.len() as u64).unwrap();
+            assert_eq!(back.setup().params.block, 2);
+            live.check(&back.replay().unwrap());
+        }
+    }
+
+    #[test]
+    fn a_world_made_of_squares_is_not_called_fresh_with_the_wrong_size() {
+        let mut p = params(Rule::Threshold { min_neighbors: 9 });
+        p.block = 3;
+        let live = Live::new(&[6, 6, 6], 4, p, 0);
+        assert_eq!(live.log.setup().start, Start::Seeded);
+        // The same world seen as single cells is not what this seed makes.
+        let mut world = World::with_blocks(&[6, 6, 6], Neighborhood::All, 4, 3, 3).unwrap();
+        world.set_block(1);
+        let setup = Setup::capture(&mut world, 4, params(Rule::Threshold { min_neighbors: 9 }), 1, 0, 0);
+        assert!(matches!(setup.start, Start::Frame(_)));
     }
 
     #[test]

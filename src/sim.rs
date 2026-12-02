@@ -179,6 +179,8 @@ pub struct World {
     rng: Rng,
     wrap: bool,
     species: usize,
+    /// Side of the random squares [`World::randomize`] fills with, 1 for single cells.
+    block: usize,
     counts: Counts,
     generation: u64,
     /// Worker threads to use. `None` uses every core.
@@ -318,6 +320,7 @@ impl World {
             rng: Rng::new(seed),
             wrap: true,
             species,
+            block: 1,
             counts: [0; MAX_SPECIES],
             generation: 0,
             pool: None,
@@ -326,6 +329,34 @@ impl World {
         };
         world.randomize();
         Ok(world)
+    }
+
+    /// Creates a world randomized in squares of side `block` (see [`World::set_block`]).
+    pub fn with_blocks(
+        sizes: &[usize],
+        neighborhood: Neighborhood,
+        seed: u32,
+        species: usize,
+        block: usize,
+    ) -> Result<Self, WorldError> {
+        let mut world = Self::with_species(sizes, neighborhood, seed, species)?;
+        if block > 1 {
+            world.set_block(block);
+            world.reseed(seed);
+            world.randomize();
+        }
+        Ok(world)
+    }
+
+    /// Side of the random squares, 1 for single cells.
+    pub fn block(&self) -> usize {
+        self.block
+    }
+
+    /// Sets the side of the squares [`World::randomize`] fills with, limited to `1..=MAX_SIZE`. With
+    /// 3 the world is filled with 3 by 3 (by 3 ...) squares of one random species each.
+    pub fn set_block(&mut self, block: usize) {
+        self.block = block.clamp(1, MAX_SIZE);
     }
 
     /// Number of dimensions.
@@ -421,7 +452,14 @@ impl World {
         let n0 = self.sizes[0];
         let (cells, row_starts) = (&mut self.cells, &self.row_starts);
         let species = self.species;
-        let mut run = || kernel::randomize(cells, row_starts, n0, seed, species);
+        let (sizes, strides, block) = (&self.sizes, &self.strides, self.block);
+        let mut run = || {
+            if block > 1 {
+                kernel::randomize_blocks(cells, row_starts, sizes, strides, seed, species, block)
+            } else {
+                kernel::randomize(cells, row_starts, n0, seed, species)
+            }
+        };
         self.counts = match self.pool.clone() {
             Some(pool) => pool.install(run),
             None => run(),
@@ -1088,6 +1126,78 @@ mod tests {
                 best.map_or(me as u8, |(sp, _)| sp as u8)
             })
             .collect()
+    }
+
+    #[test]
+    fn single_cell_squares_are_the_old_randomize() {
+        for n in [3, 7] {
+            let a = World::with_species(&[9, 7, 5], Neighborhood::Faces, 77, n).unwrap();
+            let b = World::with_blocks(&[9, 7, 5], Neighborhood::Faces, 77, n, 1).unwrap();
+            assert_eq!(snapshot(&a), snapshot(&b));
+        }
+    }
+
+    #[test]
+    fn random_squares_are_uniform_aligned_and_reproducible() {
+        for (n, sizes, block) in
+            [(3usize, vec![11usize, 9, 7], 3usize), (5, vec![8, 7, 6, 5], 2), (11, vec![7, 6, 5, 4, 3, 5], 3)]
+        {
+            let w = World::with_blocks(&sizes, Neighborhood::Faces, 123, n, block).unwrap();
+            assert_eq!(w.block(), block);
+            let cells = snapshot(&w);
+            // Every square, including the shorter ones at the far edges, holds one species.
+            let total: usize = sizes.iter().product();
+            let mut first: std::collections::HashMap<Vec<usize>, u8> = Default::default();
+            for (k, &v) in cells.iter().enumerate() {
+                let mut r = k;
+                let key: Vec<usize> = sizes
+                    .iter()
+                    .map(|&m| {
+                        let c = r % m;
+                        r /= m;
+                        c / block
+                    })
+                    .collect();
+                assert!(*first.entry(key).or_insert(v) == v, "n {n} cell {k}");
+                assert!((v as usize) < n);
+            }
+            assert_eq!(cells.len(), total);
+            let mut brute = [0u32; MAX_SPECIES];
+            for &v in &cells {
+                brute[v as usize] += 1;
+            }
+            assert_eq!(w.counts(), brute);
+            let again = World::with_blocks(&sizes, Neighborhood::Faces, 123, n, block).unwrap();
+            assert_eq!(snapshot(&again), cells);
+            let other = World::with_blocks(&sizes, Neighborhood::Faces, 124, n, block).unwrap();
+            assert_ne!(snapshot(&other), cells);
+        }
+    }
+
+    #[test]
+    fn random_squares_are_spread_evenly_and_ignore_the_thread_count() {
+        let sizes = [48usize, 40, 30, 6];
+        let build = |threads: usize| {
+            let mut w = World::with_species(&sizes, Neighborhood::All, 9, 5).unwrap();
+            w.set_threads(threads);
+            w.set_block(4);
+            w.reseed(9);
+            w.randomize();
+            (snapshot(&w), w.counts())
+        };
+        let one = build(1);
+        assert_eq!(one, build(3));
+        assert_eq!(one, build(8));
+        // 12 * 10 * 8 * 2 = 1920 squares over five species: each should hold close to a fifth.
+        let total: u32 = one.1.iter().sum();
+        for &c in &one.1[..5] {
+            let share = c as f64 / total as f64;
+            assert!((share - 0.2).abs() < 0.03, "{share}");
+        }
+        // A step on such a world keeps working.
+        let mut w = World::with_blocks(&[10, 9, 8], Neighborhood::All, 2, 7, 5).unwrap();
+        w.step(Rule::RandomNeighbor { win_chance: 0.5 });
+        assert_eq!(w.counts().iter().sum::<u32>() as usize, 10 * 9 * 8);
     }
 
     #[test]

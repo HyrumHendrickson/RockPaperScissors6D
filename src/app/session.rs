@@ -176,6 +176,7 @@ impl App {
         self.keep_sample_if_missing(sample);
         let created = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
         let regions_every = if self.show_regions_graph { self.regions_every } else { 0 };
+        self.world.set_block(self.block);
         let params = self.params();
         let setup = Setup::capture(&mut self.world, self.seed, params, self.record_every, regions_every, created);
         self.recorder = Some(ReplayLog::new(setup, &sample));
@@ -472,7 +473,10 @@ impl App {
             b
         });
         op.apply_edit(&mut self.world);
+        let params = self.params();
         if let Some(log) = &mut self.recorder {
+            // A square size changed since the last step must reach the log before the edit uses it.
+            log.sync_params(params);
             log.push_edit(op);
         }
         if let Some(b) = before {
@@ -814,6 +818,7 @@ fn setup_lines(s: &Setup, changes: usize) -> Vec<String> {
     let mut lines = vec![format!("Seed: {}", s.seed), format!("Colors: {}", s.species)];
     lines.extend(params_lines(&s.sizes, p.wrap, p.neighborhood, p.rule));
     lines.push(format!("Reseed when a species dies: {}", if p.auto_reseed { "on" } else { "off" }));
+    lines.push(format!("Random squares: {} cell{} per side", p.block, if p.block == 1 { "" } else { "s" }));
     lines.push(format!("A frame every {} step{}", s.record_every, if s.record_every == 1 { "" } else { "s" }));
     lines.push(match s.regions_every {
         0 => "Largest regions: not measured".to_string(),
@@ -950,6 +955,37 @@ mod tests {
         assert_eq!(app.species, 11);
         app.set_species(3);
         assert_eq!(app.world.species(), 3);
+    }
+
+    #[test]
+    fn random_squares_make_a_recording_that_replays_exactly() {
+        let mut app = small_app();
+        app.block = 2;
+        app.randomize();
+        assert_eq!(app.world.block(), 2);
+        app.record_every = 1;
+        let mut truth = vec![cells(&mut app)];
+        app.start_recording();
+        for i in 0..6 {
+            if i == 2 {
+                app.block = 3;
+                app.randomize();
+                truth.push(cells(&mut app));
+            }
+            app.step_once();
+            truth.push(cells(&mut app));
+        }
+        app.stop_recording();
+        let path = temp_file("squares");
+        app.save_recording_to(&path).unwrap();
+        let mut viewer = App::new();
+        open_and_wait(&mut viewer, &path).unwrap();
+        std::fs::remove_file(&path).ok();
+        assert_eq!(viewer.graph_data().0.len(), truth.len());
+        for (t, want) in truth.iter().enumerate() {
+            viewer.show_frame(t).unwrap();
+            assert_eq!(cells(&mut viewer), *want, "frame {t}");
+        }
     }
 
     #[test]
@@ -1278,6 +1314,7 @@ mod tests {
             neighborhood: Neighborhood::All,
             rule: Rule::Threshold { min_neighbors: 1 },
             auto_reseed: true,
+            block: 1,
         });
         log.push_step();
         let s = log_sample(&log);

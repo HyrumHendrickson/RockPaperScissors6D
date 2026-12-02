@@ -79,6 +79,8 @@ pub struct App {
 
     /// Reseed automatically when a species goes extinct.
     pub auto_reseed: bool,
+    /// Side of the random squares Randomize fills the world with (1 = single cells).
+    pub block: usize,
     /// Rotate the camera slowly when it is not being dragged.
     pub auto_rotate: bool,
 
@@ -161,6 +163,7 @@ impl App {
             sweep: Sweep::Off,
             sweep_clock: 0.0,
             auto_reseed: true,
+            block: 1,
             auto_rotate: true,
             show_counts_graph: true,
             show_regions_graph: false,
@@ -263,6 +266,7 @@ impl App {
             self.playback_step(1);
             return;
         }
+        self.world.set_block(self.block);
         let generation = self.world.generation();
         let before = self.history_on.then(|| {
             let mut b = Vec::new();
@@ -299,6 +303,7 @@ impl App {
             neighborhood: self.neighborhood,
             rule: self.rule(),
             auto_reseed: self.auto_reseed,
+            block: self.block,
         }
     }
 
@@ -328,6 +333,7 @@ impl App {
         };
         self.set_seed(seed);
         self.samples.clear();
+        self.world.set_block(self.block);
         self.edit(Op::Randomize(seed));
     }
 
@@ -337,8 +343,9 @@ impl App {
         self.fit_layout_to_species();
         let new_seed = seed();
         self.set_seed(new_seed);
-        self.world = World::with_species(self.layout.sizes(), self.neighborhood, new_seed, self.species)
+        self.world = World::with_blocks(self.layout.sizes(), self.neighborhood, new_seed, self.species, self.block)
             .expect("layouts are always valid");
+        self.world.set_block(self.block);
         self.world.set_wrap(self.wrap);
         self.size_edit = [1; MAX_DIMS];
         self.size_edit[..self.layout.dims()].copy_from_slice(self.layout.sizes());
@@ -514,6 +521,24 @@ impl App {
             "Randomize shows its seed here. Type one to repeat a world."
         };
         ui.label(egui::RichText::new(hint).small().weak());
+        ui.horizontal(|ui| {
+            ui.label("Square size");
+            let drag = egui::DragValue::new(&mut self.block).range(1..=MAX_SIZE).speed(0.2);
+            if ui.add_enabled(!viewing, drag).changed() {
+                self.world.set_block(self.block);
+            }
+        });
+        let text = if self.block == 1 {
+            "Randomize fills cell by cell. Raise this to fill squares (cubes, hypercubes) of one color.".to_string()
+        } else {
+            format!(
+                "Randomize fills squares of {0} cells per side ({0}^{1} cells each), one random color per square. \
+                 Applies to Randomize and to reseeds.",
+                self.block,
+                self.world.dims()
+            )
+        };
+        ui.label(egui::RichText::new(text).small().weak());
     }
 
     fn species_ui(&mut self, ui: &mut egui::Ui) {

@@ -369,6 +369,52 @@ pub(super) fn randomize(cells: &mut [u8], row_starts: &[u32], n0: usize, base_se
         .reduce(|| [0; MAX_SPECIES], add_all)
 }
 
+/// Fills the world with random squares of side `block` (the last ones in each direction may be cut
+/// short), each holding one random species, and returns the species counts. The species of a square
+/// depends only on the seed and the square's place, so the result is independent of the task split.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn randomize_blocks(
+    cells: &mut [u8],
+    row_starts: &[u32],
+    sizes: &[usize],
+    strides: &[usize],
+    base_seed: u32,
+    species: usize,
+    block: usize,
+) -> Counts {
+    let n0 = sizes[0];
+    // Squares along each axis, and the step in the square numbering along each axis.
+    let across: Vec<usize> = sizes.iter().map(|&s| s.div_ceil(block)).collect();
+    let mut place = vec![1usize; sizes.len()];
+    for d in 1..sizes.len() {
+        place[d] = place[d - 1] * across[d - 1];
+    }
+    let ranges = even_ranges(row_starts.len(), (TASK_CELLS / n0).max(1));
+    split_rows(cells, row_starts, n0, &ranges)
+        .into_par_iter()
+        .map(|(task, lo, piece)| {
+            let mut counts = [0u32; MAX_SPECIES];
+            for &start in &row_starts[ranges[task].clone()] {
+                let start = start as usize;
+                // The squares this row passes through, found from the row's other coordinates.
+                let mut id = 0usize;
+                for d in 1..sizes.len() {
+                    let c = (start / strides[d]) % (sizes[d] + 2) - 1;
+                    id += c / block * place[d];
+                }
+                let row = &mut piece[start - lo..][..n0];
+                for (b, chunk) in row.chunks_mut(block).enumerate() {
+                    let h = mix(base_seed ^ mix(((id + b) as u32).wrapping_mul(0x9E37_79B9).wrapping_add(1)));
+                    let v = ((u64::from(h) * species as u64) >> 32) as u8;
+                    chunk.fill(v);
+                    counts[v as usize] += chunk.len() as u32;
+                }
+            }
+            counts
+        })
+        .reduce(|| [0; MAX_SPECIES], add_all)
+}
+
 /// Copies the interior cells, row by row, into the compact array `out` (no borders).
 pub(super) fn gather_compact(cells: &[u8], row_starts: &[u32], n0: usize, out: &mut [u8]) {
     let rows_per_task = (TASK_CELLS / n0).max(1);
