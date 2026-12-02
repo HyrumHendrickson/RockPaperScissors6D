@@ -27,12 +27,14 @@ fn ahead(c: u8, j: usize, n: usize) -> u8 {
 
 /// Applies `decision` to a run of cells. `src` holds the current species and `rel[j - 1]` the number
 /// of neighbors that hold predator `j`. Writes the next species to `dst` and returns the counts.
+#[allow(clippy::too_many_arguments)]
 fn decide_many<T: Counter>(
     src: &[u8],
     rel: &[Vec<T>],
     dst: &mut [u8],
     n: usize,
     decision: Decision<T>,
+    team: bool,
     rng: &mut LaneRng,
     random: &mut Vec<f32>,
 ) -> Counts {
@@ -47,7 +49,9 @@ fn decide_many<T: Counter>(
                         (best, best_count) = (j + 1, v);
                     }
                 }
-                *d = if total >= cut { ahead(c, best, n) } else { c };
+                // Without teaming up only the strongest predator counts, not all of them together.
+                let reach = if team { total } else { best_count };
+                *d = if reach >= cut { ahead(c, best, n) } else { c };
             }
         }
         Decision::Threshold(None) => dst.copy_from_slice(src),
@@ -56,6 +60,19 @@ fn decide_many<T: Counter>(
             rng.fill_unit(random);
             for (x, ((d, &c), &u)) in dst.iter_mut().zip(src).zip(random.iter()).enumerate() {
                 *d = c;
+                if !team {
+                    let (mut best, mut best_count) = (0, T::default());
+                    for (j, r) in rel.iter().enumerate() {
+                        if r[x] > best_count {
+                            (best, best_count) = (j + 1, r[x]);
+                        }
+                    }
+                    let v: f32 = best_count.into();
+                    if best > 0 && u < v * scale {
+                        *d = ahead(c, best, n);
+                    }
+                    continue;
+                }
                 let mut running = 0.0f32;
                 for (j, r) in rel.iter().enumerate() {
                     let v: f32 = r[x].into();
@@ -86,6 +103,7 @@ pub(in crate::sim) fn rows_step_many(
     rule: Rule,
     base_seed: u32,
     species: usize,
+    team: bool,
 ) -> Counts {
     let decision = Decision::<u8>::new(rule, deltas.len());
     let k = predator_count(species);
@@ -115,7 +133,7 @@ pub(in crate::sim) fn rows_step_many(
                     }
                 }
                 let dst = &mut piece[start - lo..][..n0];
-                counts = add_all(counts, decide_many(row, &rel, dst, species, decision, &mut rng, &mut random));
+                counts = add_all(counts, decide_many(row, &rel, dst, species, decision, team, &mut rng, &mut random));
             }
             counts
         })
@@ -131,6 +149,7 @@ pub(in crate::sim) fn box_step_many<T: Counter>(
     next: &mut [u8],
     scratch: &mut Vec<u8>,
     base_seed: u32,
+    team: bool,
 ) -> Counts {
     let BoxWorld { sizes, wrap, rule, cells, row_starts } = *w;
     let d = sizes.len();
@@ -257,7 +276,7 @@ pub(in crate::sim) fn box_step_many<T: Counter>(
                 }
             }
             let mut dst = vec![0u8; len];
-            let counts = decide_many(&src, &rel, &mut dst, species, decision, &mut rng, &mut Vec::new());
+            let counts = decide_many(&src, &rel, &mut dst, species, decision, team, &mut rng, &mut Vec::new());
             for (rr, r) in ranges[task].clone().enumerate() {
                 let start = row_starts[r] as usize;
                 piece[start - lo..][..n0].copy_from_slice(&dst[rr * n0..(rr + 1) * n0]);

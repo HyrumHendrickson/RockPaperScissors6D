@@ -81,6 +81,8 @@ pub struct App {
     pub auto_reseed: bool,
     /// Side of the random squares Randomize fills the world with (1 = single cells).
     pub block: usize,
+    /// Whether several predators of a cell count together (more than three colors only).
+    pub team: bool,
     /// Rotate the camera slowly when it is not being dragged.
     pub auto_rotate: bool,
 
@@ -164,6 +166,7 @@ impl App {
             sweep_clock: 0.0,
             auto_reseed: true,
             block: 1,
+            team: true,
             auto_rotate: true,
             show_counts_graph: true,
             show_regions_graph: false,
@@ -267,6 +270,7 @@ impl App {
             return;
         }
         self.world.set_block(self.block);
+        self.world.set_team(self.team);
         let generation = self.world.generation();
         let before = self.history_on.then(|| {
             let mut b = Vec::new();
@@ -304,6 +308,7 @@ impl App {
             rule: self.rule(),
             auto_reseed: self.auto_reseed,
             block: self.block,
+            team: self.team,
         }
     }
 
@@ -346,6 +351,7 @@ impl App {
         self.world = World::with_blocks(self.layout.sizes(), self.neighborhood, new_seed, self.species, self.block)
             .expect("layouts are always valid");
         self.world.set_block(self.block);
+        self.world.set_team(self.team);
         self.world.set_wrap(self.wrap);
         self.size_edit = [1; MAX_DIMS];
         self.size_edit[..self.layout.dims()].copy_from_slice(self.layout.sizes());
@@ -743,6 +749,20 @@ impl App {
                 }
             });
             ui.label(egui::RichText::new(text).small().weak());
+            let team = ui.add_enabled(!self.viewing(), egui::Checkbox::new(&mut self.team, "Predators team up"));
+            if team.changed() {
+                self.world.set_team(self.team);
+            }
+            ui.label(
+                egui::RichText::new(if self.team {
+                    "A cell with several kinds of predators around it counts all of them together."
+                } else {
+                    "Only the strongest predator around a cell (most neighbors, ties to the nearest in the cycle) \
+                     counts, alone."
+                })
+                .small()
+                .weak(),
+            );
         }
     }
 

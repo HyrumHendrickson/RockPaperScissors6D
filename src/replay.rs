@@ -30,7 +30,7 @@ use crate::sim::{
 
 /// The first eight bytes of a file made by this module.
 pub const MAGIC: &[u8; 8] = b"RPS6DRPL";
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 const FIXED_BYTES: u64 = 8 + 4 + 8;
 /// Largest payload accepted, before compression.
 const MAX_PAYLOAD: u64 = 1 << 30;
@@ -51,6 +51,8 @@ pub struct Params {
     pub auto_reseed: bool,
     /// Side of the random squares used by Randomize and by automatic reseeds; 1 is single cells.
     pub block: usize,
+    /// Whether several predators of a cell count together (only matters above three species).
+    pub team: bool,
 }
 
 /// What the cells were when the run began.
@@ -176,6 +178,8 @@ pub enum Op {
     AutoReseed(bool),
     /// The side of the random squares was changed.
     Block(usize),
+    /// Predators were set to team up or not.
+    Team(bool),
 }
 
 impl Op {
@@ -249,7 +253,10 @@ impl ReplayLog {
         self.ops
             .iter()
             .filter(|op| {
-                matches!(op, Op::Rule(_) | Op::Neighborhood(_) | Op::Wrap(_) | Op::AutoReseed(_) | Op::Block(_))
+                matches!(
+                    op,
+                    Op::Rule(_) | Op::Neighborhood(_) | Op::Wrap(_) | Op::AutoReseed(_) | Op::Block(_) | Op::Team(_)
+                )
             })
             .count()
     }
@@ -312,6 +319,9 @@ impl ReplayLog {
         if now.auto_reseed != was.auto_reseed {
             changes.push(Op::AutoReseed(now.auto_reseed));
         }
+        if now.team != was.team {
+            changes.push(Op::Team(now.team));
+        }
         if now.block != was.block {
             changes.push(Op::Block(now.block));
         }
@@ -371,6 +381,7 @@ impl ReplayLog {
         put_rule(&mut o, s.params.rule);
         o.push(s.params.auto_reseed as u8);
         put(&mut o, s.params.block as u64);
+        o.push(s.params.team as u8);
         put(&mut o, s.record_every as u64);
         put(&mut o, s.regions_every as u64);
         put(&mut o, self.len() as u64);
@@ -422,6 +433,10 @@ impl ReplayLog {
                 Op::AutoReseed(a) => {
                     ops.push(7);
                     ops.push(*a as u8);
+                }
+                Op::Team(t) => {
+                    ops.push(9);
+                    ops.push(*t as u8);
                 }
                 Op::Block(b) => {
                     ops.push(8);
@@ -525,6 +540,7 @@ impl ReplayLog {
             return Err(FrameError::Corrupt("the random square size is out of range"));
         }
         let block = block as usize;
+        let team = if version >= 4 { c.flag()? } else { true };
         let record_every = c.u32()?;
         let regions_every = c.u32()?;
         let frames = c.varint()?;
@@ -548,7 +564,7 @@ impl ReplayLog {
             seed,
             generation,
             rng,
-            params: Params { wrap, neighborhood, rule, auto_reseed, block },
+            params: Params { wrap, neighborhood, rule, auto_reseed, block, team },
             record_every,
             regions_every,
             start,
@@ -587,6 +603,7 @@ impl ReplayLog {
                 5 => Op::Neighborhood(o.neighborhood()?),
                 6 => Op::Wrap(o.flag()?),
                 7 => Op::AutoReseed(o.flag()?),
+                9 => Op::Team(o.flag()?),
                 8 => {
                     let b = o.varint()?;
                     if !(1..=MAX_SIZE as u64).contains(&b) {
@@ -769,6 +786,7 @@ impl Replayer {
             .map_err(|_| FrameError::Corrupt("the world in this file cannot be created"))?;
         world.set_wrap(s.params.wrap);
         world.set_block(s.params.block);
+        world.set_team(s.params.team);
         match &s.start {
             Start::Seeded => {
                 if s.generation != 0 {
@@ -845,6 +863,10 @@ impl Replayer {
                         world.set_wrap(*w);
                     }
                     Op::AutoReseed(a) => params.auto_reseed = *a,
+                    Op::Team(t) => {
+                        params.team = *t;
+                        world.set_team(*t);
+                    }
                     Op::Block(b) => {
                         params.block = *b;
                         world.set_block(*b);
@@ -873,7 +895,7 @@ mod tests {
     }
 
     fn params(rule: Rule) -> Params {
-        Params { wrap: true, neighborhood: Neighborhood::All, rule, auto_reseed: true, block: 1 }
+        Params { wrap: true, neighborhood: Neighborhood::All, rule, auto_reseed: true, block: 1, team: true }
     }
 
     /// A live world and its log, driven the way the viewer drives them.
@@ -915,6 +937,7 @@ mod tests {
             self.world.set_neighborhood(self.params.neighborhood);
             self.world.set_wrap(self.params.wrap);
             self.world.set_block(self.params.block);
+            self.world.set_team(self.params.team);
             if self.world.step(self.params.rule) && self.params.auto_reseed {
                 self.world.randomize();
                 self.reseeds += 1;
@@ -995,6 +1018,8 @@ mod tests {
                             species: species as u8 - 1,
                         }),
                         14 => live.edit(Op::Randomize(31)),
+                        18 => live.params.team = false,
+                        24 => live.params.team = true,
                         _ => {}
                     }
                     live.step(i % 2 == 0);

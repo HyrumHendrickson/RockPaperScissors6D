@@ -181,6 +181,8 @@ pub struct World {
     species: usize,
     /// Side of the random squares [`World::randomize`] fills with, 1 for single cells.
     block: usize,
+    /// Whether different predators of a cell count together (see [`World::set_team`]).
+    team: bool,
     counts: Counts,
     generation: u64,
     /// Worker threads to use. `None` uses every core.
@@ -321,6 +323,7 @@ impl World {
             wrap: true,
             species,
             block: 1,
+            team: true,
             counts: [0; MAX_SPECIES],
             generation: 0,
             pool: None,
@@ -357,6 +360,21 @@ impl World {
     /// 3 the world is filled with 3 by 3 (by 3 ...) squares of one random species each.
     pub fn set_block(&mut self, block: usize) {
         self.block = block.clamp(1, MAX_SIZE);
+    }
+
+    /// Whether predators team up (the default). With five or more species a cell can have several
+    /// predators around it. When they team up, their neighbors are added together: the threshold
+    /// rule counts all of them against the limit, and the random rule gives each its share of the
+    /// chance. When they do not, only the strongest predator (the one with the most neighbors,
+    /// ties to the nearest in the cycle) counts, alone. Three species have a single predator, so
+    /// this changes nothing there.
+    pub fn team(&self) -> bool {
+        self.team
+    }
+
+    /// Sets whether predators team up, see [`World::team`].
+    pub fn set_team(&mut self, team: bool) {
+        self.team = team;
     }
 
     /// Number of dimensions.
@@ -641,15 +659,29 @@ impl World {
                 row_starts: &self.row_starts,
             };
             if self.dims() <= 5 {
-                kernel::box_step_many::<u8>(&world, self.species, &mut self.next, &mut self.scratch, base_seed)
+                kernel::box_step_many::<u8>(
+                    &world,
+                    self.species,
+                    &mut self.next,
+                    &mut self.scratch,
+                    base_seed,
+                    self.team,
+                )
             } else {
-                kernel::box_step_many::<u16>(&world, self.species, &mut self.next, &mut self.scratch, base_seed)
+                kernel::box_step_many::<u16>(
+                    &world,
+                    self.species,
+                    &mut self.next,
+                    &mut self.scratch,
+                    base_seed,
+                    self.team,
+                )
             }
         } else {
             self.sync_borders();
             let n0 = self.sizes[0];
             let (cells, rows, deltas) = (&self.cells, &self.row_starts, &self.deltas);
-            kernel::rows_step_many(cells, rows, deltas, n0, &mut self.next, rule, base_seed, self.species)
+            kernel::rows_step_many(cells, rows, deltas, n0, &mut self.next, rule, base_seed, self.species, self.team)
         }
     }
 
@@ -1049,7 +1081,7 @@ mod tests {
     }
 
     /// Reference for any species count: every neighbor offset is tested one by one.
-    fn naive_many_step(world: &World, state: &[u8], limit: u32) -> Vec<u8> {
+    fn naive_many_step(world: &World, state: &[u8], limit: u32, team: bool) -> Vec<u8> {
         let n = world.species();
         let sizes = world.sizes().to_vec();
         let dims = sizes.len();
@@ -1112,8 +1144,8 @@ mod tests {
                         }
                     }
                 }
-                let total_pred: u32 = per.iter().sum();
-                if total_pred < limit || total_pred == 0 {
+                let reach: u32 = if team { per.iter().sum() } else { per.iter().copied().max().unwrap_or(0) };
+                if reach < limit || reach == 0 {
                     return me as u8;
                 }
                 let mut best = None;
@@ -1126,6 +1158,32 @@ mod tests {
                 best.map_or(me as u8, |(sp, _)| sp as u8)
             })
             .collect()
+    }
+
+    #[test]
+    fn predators_team_up_only_when_allowed_and_ties_go_to_the_nearest() {
+        // A color-0 cell with three color-1 and three color-2 neighbors (the only ones that eat it).
+        let build = |team: bool| {
+            let mut w = World::with_species(&[5, 5, 5], Neighborhood::Faces, 1, 5).unwrap();
+            w.set_wrap(false);
+            w.set_team(team);
+            w.fill_box(&[0, 0, 0], &[4, 4, 4], 0);
+            for c in [[0, 1, 1], [2, 1, 1], [1, 0, 1]] {
+                w.fill_box(&c, &c, 1);
+            }
+            for c in [[1, 2, 1], [1, 1, 0], [1, 1, 2]] {
+                w.fill_box(&c, &c, 2);
+            }
+            w
+        };
+        let step = |team: bool, limit: u32| {
+            let mut w = build(team);
+            w.step(Rule::Threshold { min_neighbors: limit });
+            w.get(&[1, 1, 1])
+        };
+        assert_eq!(step(true, 5), 1, "six predators together reach 5; the tie goes to the nearest");
+        assert_eq!(step(false, 5), 0, "neither predator alone reaches 5");
+        assert_eq!(step(false, 3), 1, "one predator alone reaches 3");
     }
 
     #[test]
@@ -1244,14 +1302,17 @@ mod tests {
             (11, &[5, 4, 3, 3], Neighborhood::FacesAndEdges, 7, true),
             (5, &[9, 3, 2, 3, 2], Neighborhood::All, 30, true),
         ];
-        for (n, sizes, nbr, limit, wrap) in cases {
+        for (n, sizes, nbr, limit, wrap, team) in
+            cases.into_iter().flat_map(|c| [(c, true), (c, false)]).map(|(c, t)| (c.0, c.1, c.2, c.3, c.4, t))
+        {
             let mut world = World::with_species(sizes, nbr, 777, n).unwrap();
             world.set_wrap(wrap);
+            world.set_team(team);
             for step in 0..4 {
                 let before = snapshot(&world);
-                let expect = naive_many_step(&world, &before, limit);
+                let expect = naive_many_step(&world, &before, limit, team);
                 world.step(Rule::Threshold { min_neighbors: limit });
-                assert_eq!(snapshot(&world), expect, "n {n} {sizes:?} {nbr:?} step {step}");
+                assert_eq!(snapshot(&world), expect, "n {n} {sizes:?} {nbr:?} team {team} step {step}");
             }
             let mut brute = [0u32; MAX_SPECIES];
             for v in snapshot(&world) {
@@ -1283,10 +1344,11 @@ mod tests {
     #[test]
     fn many_species_random_rule_converts_with_the_expected_probability() {
         // A cell converts into predator `p` with probability `(neighbors holding p) / N * win`.
-        for n in [5, 7, 11] {
+        for (n, team) in [5, 7, 11].into_iter().flat_map(|n| [(n, true), (n, false)]) {
             for neighborhood in [Neighborhood::All, Neighborhood::Faces] {
                 let mut base = World::with_species(&[9, 7, 6, 5], neighborhood, 5, n).unwrap();
                 base.set_wrap(true);
+                base.set_team(team);
                 let win = 0.5f64;
                 let before = snapshot(&base);
                 let sizes = base.sizes().to_vec();
@@ -1336,6 +1398,21 @@ mod tests {
                             counts[other] += 1;
                         }
                     }
+                    if !team {
+                        // Only the strongest predator, the nearest one on a tie, keeps its count.
+                        let mut best = None;
+                        for j in 1..=predator_count(n) {
+                            let sp = (me as usize + j) % n;
+                            if best.is_none_or(|b: usize| counts[sp] > counts[b]) {
+                                best = Some(sp);
+                            }
+                        }
+                        for (sp, cnt) in counts.iter_mut().enumerate() {
+                            if Some(sp) != best {
+                                *cnt = 0;
+                            }
+                        }
+                    }
                     for (sp, &cnt) in counts.iter().enumerate() {
                         let p = cnt as f64 / total_n as f64 * win;
                         expected[k * n + sp] = p;
@@ -1357,7 +1434,10 @@ mod tests {
                 let sum_exp: f64 = expected.iter().sum();
                 let sum_obs: f64 = observed.iter().sum::<f64>() / trials as f64;
                 let tolerance = 5.0 * (variance / trials as f64).sqrt() + 1.0;
-                assert!((sum_obs - sum_exp).abs() < tolerance, "n {n} {neighborhood:?}: {sum_obs} vs {sum_exp}");
+                assert!(
+                    (sum_obs - sum_exp).abs() < tolerance,
+                    "n {n} team {team} {neighborhood:?}: {sum_obs} vs {sum_exp}"
+                );
                 // Conversions only ever go to a species that eats the old one.
                 for (k, &me) in before.iter().enumerate() {
                     for sp in 0..n {

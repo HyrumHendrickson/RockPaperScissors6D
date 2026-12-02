@@ -177,6 +177,7 @@ impl App {
         let created = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
         let regions_every = if self.show_regions_graph { self.regions_every } else { 0 };
         self.world.set_block(self.block);
+        self.world.set_team(self.team);
         let params = self.params();
         let setup = Setup::capture(&mut self.world, self.seed, params, self.record_every, regions_every, created);
         self.recorder = Some(ReplayLog::new(setup, &sample));
@@ -818,6 +819,9 @@ fn setup_lines(s: &Setup, changes: usize) -> Vec<String> {
     let mut lines = vec![format!("Seed: {}", s.seed), format!("Colors: {}", s.species)];
     lines.extend(params_lines(&s.sizes, p.wrap, p.neighborhood, p.rule));
     lines.push(format!("Reseed when a species dies: {}", if p.auto_reseed { "on" } else { "off" }));
+    if s.species > 3 {
+        lines.push(format!("Predators team up: {}", if p.team { "yes" } else { "no" }));
+    }
     lines.push(format!("Random squares: {} cell{} per side", p.block, if p.block == 1 { "" } else { "s" }));
     lines.push(format!("A frame every {} step{}", s.record_every, if s.record_every == 1 { "" } else { "s" }));
     lines.push(match s.regions_every {
@@ -982,6 +986,32 @@ mod tests {
         open_and_wait(&mut viewer, &path).unwrap();
         std::fs::remove_file(&path).ok();
         assert_eq!(viewer.graph_data().0.len(), truth.len());
+        for (t, want) in truth.iter().enumerate() {
+            viewer.show_frame(t).unwrap();
+            assert_eq!(cells(&mut viewer), *want, "frame {t}");
+        }
+    }
+
+    #[test]
+    fn a_run_with_predators_not_teaming_up_replays_exactly() {
+        let mut app = small_app();
+        app.set_species(5);
+        app.record_every = 1;
+        let mut truth = vec![cells(&mut app)];
+        app.start_recording();
+        for i in 0..8 {
+            if i == 3 {
+                app.team = false;
+            }
+            app.step_once();
+            truth.push(cells(&mut app));
+        }
+        app.stop_recording();
+        let path = temp_file("noteam");
+        app.save_recording_to(&path).unwrap();
+        let mut viewer = App::new();
+        open_and_wait(&mut viewer, &path).unwrap();
+        std::fs::remove_file(&path).ok();
         for (t, want) in truth.iter().enumerate() {
             viewer.show_frame(t).unwrap();
             assert_eq!(cells(&mut viewer), *want, "frame {t}");
@@ -1315,6 +1345,7 @@ mod tests {
             rule: Rule::Threshold { min_neighbors: 1 },
             auto_reseed: true,
             block: 1,
+            team: true,
         });
         log.push_step();
         let s = log_sample(&log);

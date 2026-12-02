@@ -14,6 +14,7 @@ A native desktop simulator of the cyclic rock-paper-scissors cellular automaton 
   - **Random neighbor**: each cell picks one random neighbor; if that neighbor beats it, the cell is converted with a configurable probability.
   - **Threshold**: a cell is converted deterministically when at least N neighbors beat it.
 - Square size for Randomize: fill the world cell by cell, or in squares of 2, 3, ... cells per side (cubes and hypercubes in higher dimensions), each one random color.
+- With 5 or more colors, a toggle decides whether the several predators of a cell team up (their neighbors add together) or only the strongest one counts.
 - 3, 5, 7, 9 or 11 colors. Each color eats the next (n-1)/2 colors around the cycle, so 3 is rock, paper, scissors and 5 gives A eats B and C, B eats C and D, and so on. Changing the colors starts a new world; more colors allow fewer cells (4 bits per cell and more step buffers).
 - Three neighborhoods: faces only (2d), faces and edges, or all adjacent cells (3^d - 1, up to 728 in 6D).
 - Multithreaded stepping (rayon) with results independent of thread count for a given seed.
