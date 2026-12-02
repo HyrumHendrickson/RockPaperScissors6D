@@ -133,6 +133,23 @@ impl Layout {
         }
     }
 
+    /// Takes the dimension count and every size from a world that is known to be valid, for
+    /// example one read from a saved file. Returns `false` and changes nothing if the shape does
+    /// not fit the limits.
+    pub fn set_shape(&mut self, sizes: &[usize]) -> bool {
+        let ok = (MIN_DIMS..=MAX_DIMS).contains(&sizes.len())
+            && sizes.iter().all(|&s| (1..=MAX_SIZE).contains(&s))
+            && padded_cells(sizes) <= MAX_PADDED_CELLS;
+        if ok {
+            self.set_dims(sizes.len());
+            self.sizes[..sizes.len()].copy_from_slice(sizes);
+            for d in 0..self.dims {
+                self.fixed[d] = self.fixed[d].min(self.sizes[d] - 1);
+            }
+        }
+        ok
+    }
+
     /// Sets the size of dimension `d`, limited by [`MAX_SIZE`] and the memory cap. Returns the size used.
     pub fn set_size(&mut self, d: usize, size: usize) -> usize {
         self.sizes[d] = size.clamp(1, MAX_SIZE);
@@ -263,5 +280,17 @@ mod tests {
         assert_eq!(l.fixed_at(3), 3);
         l.set_fixed(3, 100);
         assert_eq!(l.fixed_at(3), 3);
+    }
+
+    #[test]
+    fn a_shape_from_a_file_is_taken_whole() {
+        let mut l = Layout::default();
+        assert!(l.set_shape(&[20, 20, 20, 20, 20, 20]));
+        assert_eq!(l.sizes(), &[20; 6]);
+        assert!(!l.set_shape(&[64; 6]));
+        assert!(!l.set_shape(&[4, 4]));
+        assert_eq!(l.sizes(), &[20; 6]);
+        assert!(l.set_shape(&[7, 6, 5]));
+        assert_eq!((l.dims(), l.sizes()), (3, &[7, 6, 5][..]));
     }
 }

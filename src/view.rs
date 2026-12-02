@@ -60,6 +60,79 @@ pub struct SliceImage {
     pub rgba: Vec<u8>,
 }
 
+/// The first visible cell that a ray meets inside a cube of `size` cells.
+///
+/// The cube is centered on the origin and every cell is one unit wide, as in
+/// [`Instance::position`]. `visible(x, y, z)` says whether a cell can be hit (inside the cut and
+/// not hidden). Returns the cell's coordinates, counted from 0.
+pub fn pick(
+    size: [usize; 3],
+    origin: [f32; 3],
+    dir: [f32; 3],
+    visible: impl Fn(usize, usize, usize) -> bool,
+) -> Option<[usize; 3]> {
+    // Where the ray enters the box, found with the slab method.
+    let (mut t0, mut t1) = (0.0f32, f32::INFINITY);
+    for a in 0..3 {
+        let half = size[a] as f32 / 2.0;
+        if dir[a].abs() < 1e-9 {
+            if origin[a] < -half || origin[a] > half {
+                return None;
+            }
+        } else {
+            let (mut a0, mut a1) = ((-half - origin[a]) / dir[a], (half - origin[a]) / dir[a]);
+            if a0 > a1 {
+                std::mem::swap(&mut a0, &mut a1);
+            }
+            t0 = t0.max(a0);
+            t1 = t1.min(a1);
+        }
+    }
+    if t0 > t1 {
+        return None;
+    }
+    // Walk the cells along the ray (Amanatides and Woo).
+    let start = t0 + 1e-4;
+    let mut cell = [0i64; 3];
+    let mut step = [0i64; 3];
+    let mut t_max = [f32::INFINITY; 3];
+    let mut t_delta = [f32::INFINITY; 3];
+    for a in 0..3 {
+        let half = size[a] as f32 / 2.0;
+        let p = origin[a] + dir[a] * start + half;
+        cell[a] = (p.floor() as i64).clamp(0, size[a] as i64 - 1);
+        if dir[a] > 1e-9 {
+            step[a] = 1;
+            t_delta[a] = 1.0 / dir[a];
+            t_max[a] = start + ((cell[a] + 1) as f32 - p) / dir[a];
+        } else if dir[a] < -1e-9 {
+            step[a] = -1;
+            t_delta[a] = -1.0 / dir[a];
+            t_max[a] = start + (cell[a] as f32 - p) / dir[a];
+        }
+    }
+    loop {
+        if visible(cell[0] as usize, cell[1] as usize, cell[2] as usize) {
+            return Some([cell[0] as usize, cell[1] as usize, cell[2] as usize]);
+        }
+        let a = if t_max[0] <= t_max[1] && t_max[0] <= t_max[2] {
+            0
+        } else if t_max[1] <= t_max[2] {
+            1
+        } else {
+            2
+        };
+        if step[a] == 0 {
+            return None;
+        }
+        cell[a] += step[a];
+        if cell[a] < 0 || cell[a] >= size[a] as i64 {
+            return None;
+        }
+        t_max[a] += t_delta[a];
+    }
+}
+
 /// Most cubes handed to the renderer. Beyond this the upload and draw cost dominates, so the
 /// remaining cubes are dropped and [`ViewBuilder::truncated`] reports it.
 pub const MAX_INSTANCES: usize = 1_000_000;
@@ -429,5 +502,48 @@ mod tests {
     fn repeated_axes_are_rejected() {
         let w = world();
         ViewBuilder::new().build(&w, &spec([0, 0, 1]));
+    }
+
+    #[test]
+    fn a_ray_hits_the_first_visible_cell_it_meets() {
+        let all = |_: usize, _: usize, _: usize| true;
+        // Along +x from the left: the first cell of that row.
+        assert_eq!(pick([4, 3, 5], [-10.0, 0.0, 0.0], [1.0, 0.0, 0.0], all), Some([0, 1, 2]));
+        // From the right.
+        assert_eq!(pick([4, 3, 5], [10.0, 0.4, -1.2], [-1.0, 0.0, 0.0], all), Some([3, 1, 1]));
+        // A cell that cannot be hit is skipped.
+        assert_eq!(pick([4, 3, 5], [-10.0, 0.0, 0.0], [1.0, 0.0, 0.0], |x, _, _| x >= 2), Some([2, 1, 2]));
+        // Missing the box, and pointing away from it.
+        assert_eq!(pick([4, 3, 5], [-10.0, 9.0, 0.0], [1.0, 0.0, 0.0], all), None);
+        assert_eq!(pick([4, 3, 5], [-10.0, 0.0, 0.0], [-1.0, 0.0, 0.0], all), None);
+        // Nothing visible.
+        assert_eq!(pick([4, 3, 5], [-10.0, 0.0, 0.0], [1.0, 0.0, 0.0], |_, _, _| false), None);
+    }
+
+    #[test]
+    fn a_diagonal_ray_agrees_with_stepping_the_ray_in_small_steps() {
+        let size = [6, 5, 4];
+        let vis = |x: usize, y: usize, z: usize| (x * 7 + y * 3 + z).is_multiple_of(5);
+        for (o, d) in [
+            ([-9.0f32, -7.0, -6.0], [0.7f32, 0.5, 0.45]),
+            ([8.0, 6.0, -5.0], [-0.8, -0.5, 0.4]),
+            ([0.3, 9.0, 0.2], [0.05, -1.0, 0.03]),
+        ] {
+            let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+            let d = [d[0] / len, d[1] / len, d[2] / len];
+            let mut expect = None;
+            let mut t = 0.0f32;
+            while t < 40.0 && expect.is_none() {
+                let p: Vec<f32> = (0..3).map(|a| o[a] + d[a] * t + size[a] as f32 / 2.0).collect();
+                if (0..3).all(|a| p[a] >= 0.0 && p[a] < size[a] as f32) {
+                    let c = [p[0] as usize, p[1] as usize, p[2] as usize];
+                    if vis(c[0], c[1], c[2]) {
+                        expect = Some(c);
+                    }
+                }
+                t += 0.002;
+            }
+            assert_eq!(pick(size, o, d, vis), expect, "ray from {o:?}");
+        }
     }
 }

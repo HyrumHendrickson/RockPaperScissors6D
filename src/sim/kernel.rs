@@ -359,6 +359,65 @@ pub(super) fn randomize(cells: &mut [u8], row_starts: &[u32], n0: usize, base_se
         .reduce(|| [0; 3], add_counts)
 }
 
+/// Copies the interior cells, row by row, into the compact array `out` (no borders).
+pub(super) fn gather_compact(cells: &[u8], row_starts: &[u32], n0: usize, out: &mut [u8]) {
+    let rows_per_task = (TASK_CELLS / n0).max(1);
+    out.par_chunks_mut(rows_per_task * n0).enumerate().for_each(|(task, chunk)| {
+        for (rr, row) in chunk.chunks_mut(n0).enumerate() {
+            let start = row_starts[task * rows_per_task + rr] as usize;
+            row.copy_from_slice(&cells[start..start + n0]);
+        }
+    });
+}
+
+/// The reverse of [`gather_compact`]: writes the compact array into the interior rows.
+pub(super) fn scatter_compact(cells: &mut [u8], row_starts: &[u32], n0: usize, compact: &[u8]) {
+    let ranges = even_ranges(row_starts.len(), (TASK_CELLS / n0).max(1));
+    split_rows(cells, row_starts, n0, &ranges).into_par_iter().for_each(|(task, lo, piece)| {
+        for r in ranges[task].clone() {
+            let start = row_starts[r] as usize;
+            piece[start - lo..][..n0].copy_from_slice(&compact[r * n0..(r + 1) * n0]);
+        }
+    });
+}
+
+/// How many cells of each species the compact array holds.
+pub(super) fn count_species(compact: &[u8]) -> [u32; 3] {
+    compact
+        .par_chunks(TASK_CELLS * 4)
+        .map(|chunk| {
+            let rock = chunk.iter().filter(|&&v| v == 0).count() as u32;
+            let paper = chunk.iter().filter(|&&v| v == 1).count() as u32;
+            [rock, paper, chunk.len() as u32 - rock - paper]
+        })
+        .reduce(|| [0; 3], add_counts)
+}
+
+/// Packs a compact array into 2 bits per cell, four cells to a byte, lowest bits first.
+pub(super) fn pack_cells(compact: &[u8], out: &mut [u8]) {
+    out.par_chunks_mut(TASK_CELLS).enumerate().for_each(|(i, chunk)| {
+        let source = &compact[(i * TASK_CELLS * 4).min(compact.len())..];
+        for (byte, quad) in chunk.iter_mut().zip(source.chunks(4)) {
+            let mut b = 0u8;
+            for (k, &c) in quad.iter().enumerate() {
+                b |= c << (2 * k);
+            }
+            *byte = b;
+        }
+    });
+}
+
+/// The reverse of [`pack_cells`].
+pub(super) fn unpack_cells(packed: &[u8], compact: &mut [u8]) {
+    compact.par_chunks_mut(TASK_CELLS * 4).enumerate().for_each(|(i, chunk)| {
+        for (quad, &byte) in chunk.chunks_mut(4).zip(&packed[i * TASK_CELLS..]) {
+            for (k, c) in quad.iter_mut().enumerate() {
+                *c = (byte >> (2 * k)) & 3;
+            }
+        }
+    });
+}
+
 /// One step for neighborhoods that are counted neighbor by neighbor. `cells` must have valid
 /// borders. Results go to `next`, and the new species counts are returned.
 pub(super) fn rows_step(

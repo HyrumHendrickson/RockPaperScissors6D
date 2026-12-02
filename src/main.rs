@@ -28,12 +28,13 @@ fn main() {
             frame_input.device_pixel_ratio,
             |ui| app.ui(ui),
         );
+        app.run_file_requests();
         app.tick(frame_input.elapsed_time);
         if app.take_dirty() {
             let instances = app.build_view().to_vec();
             scene.update(&mut app, &instances);
         }
-        scene.render(&mut frame_input, &mut gui, &app);
+        scene.render(&mut frame_input, &mut gui, &mut app);
         FrameOutput::default()
     });
 }

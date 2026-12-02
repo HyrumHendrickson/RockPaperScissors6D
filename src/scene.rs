@@ -19,6 +19,7 @@ pub struct Scene {
     camera: Camera,
     control: OrbitControl,
     dragging: bool,
+    press: Option<(MouseButton, PhysicalPoint)>,
     shown_cubes: usize,
     cube_size: [usize; 3],
 }
@@ -99,6 +100,7 @@ impl Scene {
             camera,
             control: OrbitControl::new(vec3(0.0, 0.0, 0.0), 1.0, 1000.0),
             dragging: false,
+            press: None,
             shown_cubes: 0,
             cube_size: [0; 3],
         }
@@ -152,7 +154,7 @@ impl Scene {
     }
 
     /// Handles mouse input and draws one frame. Returns once the frame has been submitted.
-    pub fn render(&mut self, frame_input: &mut FrameInput, gui: &mut GUI, app: &App) {
+    pub fn render(&mut self, frame_input: &mut FrameInput, gui: &mut GUI, app: &mut App) {
         // Leave the control panel uncovered: the 3D view uses the area to its right.
         let panel_px = ((PANEL_WIDTH + 12.0) * frame_input.device_pixel_ratio) as u32;
         let panel_px = panel_px.min(frame_input.viewport.width / 2);
@@ -163,10 +165,23 @@ impl Scene {
             height: frame_input.viewport.height,
         });
 
+        let mut clicks = Vec::new();
         for event in &frame_input.events {
             match event {
-                Event::MousePress { button: MouseButton::Left, handled: false, .. } => self.dragging = true,
-                Event::MouseRelease { .. } => self.dragging = false,
+                Event::MousePress { button, position, handled: false, .. } => {
+                    self.dragging = *button == MouseButton::Left;
+                    self.press = Some((*button, *position));
+                }
+                Event::MouseRelease { button, position, handled, .. } => {
+                    self.dragging = false;
+                    // A press and release in nearly the same place is a click, not a drag.
+                    if let Some((pressed, at)) = self.press.take() {
+                        let moved = (position.x - at.x).hypot(position.y - at.y);
+                        if pressed == *button && !*handled && moved < 4.0 * frame_input.device_pixel_ratio {
+                            clicks.push((*button, *position));
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -177,6 +192,13 @@ impl Scene {
                 0.00015 * frame_input.elapsed_time as f32,
                 0.0,
             );
+        }
+
+        for (button, position) in clicks {
+            if matches!(button, MouseButton::Left | MouseButton::Right) {
+                let (o, d) = (self.camera.position_at_pixel(position), self.camera.view_direction_at_pixel(position));
+                app.click_ray([o.x, o.y, o.z], [d.x, d.y, d.z], button == MouseButton::Left);
+            }
         }
 
         let mut objects: Vec<&dyn Object> = vec![&self.frame, &self.plane];

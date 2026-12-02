@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Graphs can be switched on and off. A new graph shows the largest connected region of each species (face adjacency, wrap-aware), optionally measured every N steps. Nothing is computed for a graph that is off.
+- Record a run (every N steps, with a memory limit) and save it to any folder (default: Downloads) as a `.rps6d` file; open a file from anywhere. A saved run holds every frame (2 bits per cell, XOR deltas, LZ4, keyframes every 64 frames) plus the counts and region sizes of each frame, so it plays at the chosen speed whatever the original step time was. Viewing supports the usual toggles, cuts, slices, graphs, scrubbing and stepping back.
+- Edit mode for a saved run: run the world live from the shown frame without touching the file; record and save again from there.
+- Editing while paused: fill the whole world, the current cube or the current layer with a species; click a cell in the 3D view or the cross-section to cycle it (left forward, right back), with an adjustable block size.
+- Optional step-back history (off by default, memory-limited). Always available when viewing a saved run.
 - New stepping engine: the random-neighbor rule is computed as a per-cell probability from the neighbor count, which is the same process, so both rules share the separable box-sum path on the all-adjacent neighborhood. 6D worlds of 16^6 cells step about 8 times faster with the threshold rule and 3.6 times faster with the random rule on 2 cores.
 - Box sums run on compact one-byte arrays, fused over the low axes in cache-sized blocks, with no border synchronization.
 - Parallelism uses rayon; results are still independent of the thread count.

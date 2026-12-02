@@ -7,9 +7,16 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use three_d::egui::{self, Color32, Stroke};
 
+use crate::clusters::UNMEASURED;
+use crate::frames::{History, Recording, Sample};
 use crate::layout::{Layout, Role};
 use crate::sim::{Neighborhood, Rule, World, MAX_DIMS, MAX_SIZE, MIN_DIMS};
 use crate::view::{CutMode, Instance, SliceImage, ViewBuilder, ViewSpec, MAX_INSTANCES, SPECIES_COLORS};
+
+mod session;
+
+pub use session::FileRequest;
+use session::{FillScope, Playback, DEFAULT_HISTORY_MB, DEFAULT_RECORD_MB};
 
 /// Width of the control panel in points.
 pub const PANEL_WIDTH: f32 = 316.0;
@@ -62,7 +69,32 @@ pub struct App {
     /// Rotate the camera slowly when it is not being dragged.
     pub auto_rotate: bool,
 
-    history: VecDeque<[u32; 3]>,
+    show_counts_graph: bool,
+    show_regions_graph: bool,
+    /// Largest regions are measured once every this many steps.
+    regions_every: u32,
+    regions_wait: u32,
+    last_regions: [u32; 3],
+    /// What the live graphs draw, newest last.
+    samples: VecDeque<Sample>,
+
+    recorder: Option<Recording>,
+    /// The latest finished recording, waiting to be saved.
+    finished: Option<Recording>,
+    record_every: u32,
+    record_wait: u32,
+    record_limit_mb: u32,
+    playback: Option<Playback>,
+    history_on: bool,
+    history: History,
+    history_limit_mb: u32,
+    brush: usize,
+    fill_scope: FillScope,
+    request: Option<FileRequest>,
+    status: String,
+    /// Scratch space for packed frames.
+    packed: Vec<u8>,
+
     dirty: bool,
     cube_size: [usize; 3],
     slice: Option<SliceImage>,
@@ -110,14 +142,33 @@ impl App {
             sweep_clock: 0.0,
             auto_reseed: true,
             auto_rotate: true,
-            history: VecDeque::new(),
+            show_counts_graph: true,
+            show_regions_graph: false,
+            regions_every: 1,
+            regions_wait: 0,
+            last_regions: [UNMEASURED; 3],
+            samples: VecDeque::new(),
+            recorder: None,
+            finished: None,
+            record_every: 1,
+            record_wait: 0,
+            record_limit_mb: DEFAULT_RECORD_MB,
+            playback: None,
+            history_on: false,
+            history: History::new(DEFAULT_HISTORY_MB as usize * (1 << 20)),
+            history_limit_mb: DEFAULT_HISTORY_MB,
+            brush: 1,
+            fill_scope: FillScope::World,
+            request: None,
+            status: String::new(),
+            packed: Vec::new(),
             dirty: true,
             cube_size: [1; 3],
             slice: None,
             slice_caption: String::new(),
             texture: None,
         };
-        app.record_counts();
+        app.refresh_sample();
         app
     }
 
@@ -186,40 +237,55 @@ impl App {
         }
     }
 
-    fn record_counts(&mut self) {
-        self.history.push_back(self.world.counts());
-        while self.history.len() > HISTORY_LEN {
-            self.history.pop_front();
-        }
-    }
-
     fn step_once(&mut self) {
+        if self.viewing() {
+            self.playback_step(1);
+            return;
+        }
+        let generation = self.world.generation();
+        let before = self.history_on.then(|| {
+            let mut b = Vec::new();
+            self.world.pack(&mut b);
+            b
+        });
         let extinct = self.world.step(self.rule());
         if extinct && self.auto_reseed {
             self.world.randomize();
-            self.history.clear();
+            self.samples.clear();
         }
-        self.record_counts();
+        if let Some(b) = before {
+            self.remember(generation, &b);
+        }
+        if self.wants_samples() {
+            let s = self.make_sample(false);
+            self.keep_sample(s);
+            self.record_frame(s, false);
+        }
         self.dirty = true;
     }
 
     fn randomize(&mut self) {
-        self.world.reseed(seed());
-        self.world.randomize();
-        self.history.clear();
-        self.record_counts();
-        self.dirty = true;
+        if self.viewing() {
+            return;
+        }
+        self.samples.clear();
+        self.edit(|w| {
+            w.reseed(seed());
+            w.randomize();
+        });
     }
 
     /// Builds a fresh world after the layout or neighborhood changed.
     fn rebuild_world(&mut self) {
+        self.stop_recording();
         self.world = World::new(self.layout.sizes(), self.neighborhood, seed()).expect("layouts are always valid");
         self.world.set_wrap(self.wrap);
         self.size_edit = [1; MAX_DIMS];
         self.size_edit[..self.layout.dims()].copy_from_slice(self.layout.sizes());
         self.threshold = self.threshold.clamp(1, self.world.neighbor_count() as u32);
         self.history.clear();
-        self.record_counts();
+        self.samples.clear();
+        self.refresh_sample();
         self.cut_pos = usize::MAX;
         self.sweep = Sweep::Off;
         self.dirty = true;
@@ -299,24 +365,34 @@ impl App {
             if ui.button(if self.playing { "Pause" } else { "Play" }).clicked() {
                 self.playing = !self.playing;
             }
+            if (self.viewing() || self.history_on)
+                && ui.add_enabled(self.can_go_back(), egui::Button::new("Back")).clicked()
+            {
+                self.playing = false;
+                self.go_back();
+            }
             if ui.button("Step").clicked() {
                 self.playing = false;
                 self.step_once();
             }
-            if ui.button("Randomize").clicked() {
+            if ui.add_enabled(!self.viewing(), egui::Button::new("Randomize")).clicked() {
                 self.randomize();
             }
         });
         ui.add_space(4.0);
         self.species_ui(ui);
-        self.chart_ui(ui);
+        self.graphs_ui(ui);
+        self.recording_ui(ui);
+        self.edit_ui(ui);
         self.rule_ui(ui);
-        self.dimensions_ui(ui);
+        let free = self.playback.is_none();
+        ui.add_enabled_ui(free, |ui| self.dimensions_ui(ui));
         self.cube_position_ui(ui);
         self.cut_ui(ui);
         Self::section(ui, "Other");
         ui.checkbox(&mut self.auto_reseed, "Reseed if a species dies");
         ui.checkbox(&mut self.auto_rotate, "Auto-rotate");
+        self.history_ui(ui);
         ui.add_space(6.0);
         ui.label(
             egui::RichText::new(
@@ -346,53 +422,114 @@ impl App {
         }
     }
 
-    fn chart_ui(&self, ui: &mut egui::Ui) {
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 64.0), egui::Sense::hover());
-        let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 4.0, Color32::from_rgb(17, 20, 28));
-        let total = self.world.cell_count() as f32;
-        let n = self.history.len();
-        for s in 0..3 {
-            let c = SPECIES_COLORS[s];
-            let color = Color32::from_rgb((c[0] * 255.0) as u8, (c[1] * 255.0) as u8, (c[2] * 255.0) as u8);
-            let points: Vec<egui::Pos2> = self
-                .history
-                .iter()
-                .enumerate()
-                .map(|(t, counts)| {
-                    let x =
-                        rect.left() + 2.0 + if n > 1 { t as f32 / (n - 1) as f32 } else { 0.0 } * (rect.width() - 4.0);
-                    let y = rect.bottom() - 2.0 - counts[s] as f32 / total * (rect.height() - 4.0) * 1.5;
-                    egui::pos2(x, y.clamp(rect.top() + 1.0, rect.bottom() - 1.0))
-                })
-                .collect();
-            if points.len() > 1 {
-                painter.add(egui::Shape::line(points, Stroke::new(1.5_f32, color)));
+    fn graphs_ui(&mut self, ui: &mut egui::Ui) {
+        Self::section(ui, "Graphs");
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            changed |= ui.checkbox(&mut self.show_counts_graph, "Population").changed();
+            changed |= ui.checkbox(&mut self.show_regions_graph, "Largest region").changed();
+        });
+        if self.show_regions_graph {
+            ui.horizontal(|ui| {
+                ui.label("Measure every");
+                ui.add_enabled(
+                    !self.viewing(),
+                    egui::Slider::new(&mut self.regions_every, 1..=100).suffix(" steps").logarithmic(true),
+                );
+            });
+        }
+        if changed && !self.viewing() {
+            if !self.show_counts_graph && !self.show_regions_graph {
+                self.samples.clear();
             }
+            self.refresh_sample();
+        }
+        if !self.show_counts_graph && !self.show_regions_graph {
+            return;
+        }
+        let (samples, at) = self.graph_data();
+        let total = self.world.cell_count() as f32;
+        if self.show_counts_graph {
+            ui.label(egui::RichText::new("Cells of each species").small().weak());
+            draw_chart(ui, &samples, at, |s, i| Some(s.counts[i]).map(|c| c as f32 / total * 1.5));
+        }
+        if self.show_regions_graph {
+            ui.label(egui::RichText::new("Largest connected region of each species").small().weak());
+            draw_chart(ui, &samples, at, |s, i| (s.regions[i] != UNMEASURED).then(|| s.regions[i] as f32 / total));
+            match samples.iter().rev().find(|s| s.regions[0] != UNMEASURED) {
+                Some(s) => {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Rock {}   Paper {}   Scissors {}",
+                            group_digits(s.regions[0] as usize),
+                            group_digits(s.regions[1] as usize),
+                            group_digits(s.regions[2] as usize)
+                        ))
+                        .small(),
+                    );
+                }
+                None if self.viewing() => {
+                    ui.label(egui::RichText::new("Not recorded in this file.").small().weak());
+                }
+                None => {}
+            }
+        }
+    }
+
+    fn history_ui(&mut self, ui: &mut egui::Ui) {
+        if ui.checkbox(&mut self.history_on, "Allow stepping back (uses memory)").changed() && !self.history_on {
+            self.history.clear();
+        }
+        if self.history_on {
+            ui.horizontal(|ui| {
+                ui.label("History limit");
+                if ui
+                    .add(egui::Slider::new(&mut self.history_limit_mb, 8..=8192).suffix(" MB").logarithmic(true))
+                    .changed()
+                {
+                    self.history.set_limit(self.history_limit_mb as usize * (1 << 20));
+                }
+            });
+            ui.label(
+                egui::RichText::new(format!(
+                    "{} steps stored, {:.1} MB",
+                    self.history.len(),
+                    self.history.bytes() as f64 / (1 << 20) as f64
+                ))
+                .small()
+                .weak(),
+            );
         }
     }
 
     fn rule_ui(&mut self, ui: &mut egui::Ui) {
         Self::section(ui, "Rule");
+        let locked = self.viewing();
         egui::Grid::new("rule").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
             ui.label("Type");
-            egui::ComboBox::from_id_salt("rule_kind")
-                .selected_text(if self.rule_kind == RuleKind::RandomNeighbor { "Random neighbor" } else { "Threshold" })
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.rule_kind, RuleKind::RandomNeighbor, "Random neighbor");
-                    ui.selectable_value(&mut self.rule_kind, RuleKind::Threshold, "Threshold");
-                });
+            ui.add_enabled_ui(!locked, |ui| {
+                egui::ComboBox::from_id_salt("rule_kind")
+                    .selected_text(if self.rule_kind == RuleKind::RandomNeighbor {
+                        "Random neighbor"
+                    } else {
+                        "Threshold"
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.rule_kind, RuleKind::RandomNeighbor, "Random neighbor");
+                        ui.selectable_value(&mut self.rule_kind, RuleKind::Threshold, "Threshold");
+                    });
+            });
             ui.end_row();
 
             match self.rule_kind {
                 RuleKind::RandomNeighbor => {
                     ui.label("Win chance");
-                    ui.add(egui::Slider::new(&mut self.win_chance, 5.0..=100.0).suffix("%").integer());
+                    ui.add_enabled(!locked, egui::Slider::new(&mut self.win_chance, 5.0..=100.0).suffix("%").integer());
                 }
                 RuleKind::Threshold => {
                     ui.label("Threshold");
                     let max = self.world.neighbor_count() as u32;
-                    ui.add(egui::Slider::new(&mut self.threshold, 1..=max).suffix(" neighbors"));
+                    ui.add_enabled(!locked, egui::Slider::new(&mut self.threshold, 1..=max).suffix(" neighbors"));
                 }
             }
             ui.end_row();
@@ -400,13 +537,15 @@ impl App {
             ui.label("Neighbors");
             let before = self.neighborhood;
             let dims = self.layout.dims();
-            egui::ComboBox::from_id_salt("neighborhood")
-                .selected_text(neighborhood_label(self.neighborhood, dims))
-                .show_ui(ui, |ui| {
-                    for n in [Neighborhood::Faces, Neighborhood::FacesAndEdges, Neighborhood::All] {
-                        ui.selectable_value(&mut self.neighborhood, n, neighborhood_label(n, dims));
-                    }
-                });
+            ui.add_enabled_ui(!locked, |ui| {
+                egui::ComboBox::from_id_salt("neighborhood")
+                    .selected_text(neighborhood_label(self.neighborhood, dims))
+                    .show_ui(ui, |ui| {
+                        for n in [Neighborhood::Faces, Neighborhood::FacesAndEdges, Neighborhood::All] {
+                            ui.selectable_value(&mut self.neighborhood, n, neighborhood_label(n, dims));
+                        }
+                    });
+            });
             if self.neighborhood != before {
                 self.world.set_neighborhood(self.neighborhood);
                 self.threshold = self.threshold.clamp(1, self.world.neighbor_count() as u32);
@@ -414,7 +553,7 @@ impl App {
             ui.end_row();
 
             ui.label("Edges");
-            if ui.checkbox(&mut self.wrap, "Wrap around").changed() {
+            if ui.add_enabled(!locked, egui::Checkbox::new(&mut self.wrap, "Wrap around")).changed() {
                 self.world.set_wrap(self.wrap);
             }
             ui.end_row();
@@ -590,14 +729,64 @@ impl App {
         let scale = 200.0 / tw.max(th).max(1) as f32;
         let size = egui::vec2(tw as f32 * scale, th as f32 * scale);
         let caption = self.slice_caption.clone();
+        let mut click: Option<(usize, usize, bool)> = None;
         egui::Area::new(egui::Id::new("cross_section"))
             .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-12.0, -12.0))
             .show(&ctx, |ui| {
                 egui::Frame::window(ui.style()).show(ui, |ui| {
                     ui.label(egui::RichText::new(caption).small().weak());
-                    ui.add(egui::Image::new((tex.id(), size)));
+                    let response = ui.add(egui::Image::new((tex.id(), size)).sense(egui::Sense::click()));
+                    let forward = response.clicked_by(egui::PointerButton::Primary);
+                    if forward || response.clicked_by(egui::PointerButton::Secondary) {
+                        if let Some(pos) = response.interact_pointer_pos() {
+                            let u = (((pos.x - response.rect.left()) / scale) as usize).min(tw - 1);
+                            let v = (((pos.y - response.rect.top()) / scale) as usize).min(th - 1);
+                            click = Some((u, v, forward));
+                        }
+                    }
                 });
             });
+        if let Some((u, v, forward)) = click {
+            self.click_cross_section(u, v, forward);
+        }
+    }
+}
+
+/// Draws one line per species. `value` gives a point's height as a fraction of the chart, or
+/// `None` where nothing was measured, which leaves a gap. `at` marks a position from 0 to 1.
+fn draw_chart(ui: &mut egui::Ui, samples: &[Sample], at: Option<f32>, value: impl Fn(&Sample, usize) -> Option<f32>) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 64.0), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 4.0, Color32::from_rgb(17, 20, 28));
+    let n = samples.len();
+    let x_at = |t: f32| rect.left() + 2.0 + t * (rect.width() - 4.0);
+    for (s, c) in SPECIES_COLORS.iter().enumerate() {
+        let color = Color32::from_rgb((c[0] * 255.0) as u8, (c[1] * 255.0) as u8, (c[2] * 255.0) as u8);
+        let mut segment: Vec<egui::Pos2> = Vec::new();
+        let flush = |segment: &mut Vec<egui::Pos2>| {
+            if segment.len() > 1 {
+                painter.add(egui::Shape::line(std::mem::take(segment), Stroke::new(1.5_f32, color)));
+            }
+            segment.clear();
+        };
+        for (t, sample) in samples.iter().enumerate() {
+            match value(sample, s) {
+                Some(v) => {
+                    let x = x_at(if n > 1 { t as f32 / (n - 1) as f32 } else { 0.0 });
+                    let y = rect.bottom() - 2.0 - v * (rect.height() - 4.0);
+                    segment.push(egui::pos2(x, y.clamp(rect.top() + 1.0, rect.bottom() - 1.0)));
+                }
+                None => flush(&mut segment),
+            }
+        }
+        flush(&mut segment);
+    }
+    if let Some(t) = at {
+        let x = x_at(t);
+        painter.line_segment(
+            [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
+            Stroke::new(1.0_f32, Color32::from_rgb(91, 123, 255)),
+        );
     }
 }
 

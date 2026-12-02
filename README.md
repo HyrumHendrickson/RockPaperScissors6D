@@ -15,6 +15,10 @@ A native desktop simulator of the cyclic rock-paper-scissors cellular automaton 
   - **Threshold**: a cell is converted deterministically when at least N neighbors beat it.
 - Three neighborhoods: faces only (2d), faces and edges, or all adjacent cells (3^d - 1, up to 728 in 6D).
 - Multithreaded stepping (rayon) with results independent of thread count for a given seed.
+- Graphs of population and of the largest connected region of each species, each switchable; a graph that is off costs nothing.
+- Record a run and save it to a `.rps6d` file, open it later from anywhere and play, scrub or step back through it at normal speed, with all the usual views and graphs. Edit mode runs a live world from any saved frame without changing the file.
+- Pause and edit: fill the world, the current cube or the current layer with a species, or click cells (3D view or cross-section) to cycle them, with an adjustable block size.
+- Optional step-back history (off by default to save memory).
 - Sweep mode that animates the cut plane or a slice coordinate, auto-rotate, per-species visibility, live population chart, optional automatic reseed on extinction.
 
 ## Requirements
@@ -36,6 +40,11 @@ Always use `--release`; debug builds are far slower for the larger worlds.
 ## Using the application
 
 - Drag in the 3D view to orbit, scroll to zoom.
+- Recording: **Record** starts capturing the world (every N steps; it stops by itself at the memory limit), **Stop recording** ends it, **Save...** writes a `.rps6d` file (the dialog opens in Downloads), **Open...** loads one from anywhere. A saved run is stored compactly, at roughly a tenth of a byte or less per cell per frame for similar frames.
+- While a saved run is open its frames play at the speed setting; use the Frame slider, Step and Back to move. Rule, neighborhood and wrap show the saved settings and are locked. Turn on **Edit mode** to run the world live from the shown frame; the file is not changed, and you can record and save the new run. **Close file** returns to ordinary use.
+- Editing: pause, then use the Fill buttons (whole world, current cube, current layer) or click a cell. Left click cycles rock, paper, scissors; right click goes the other way. Click size is the side of the block changed, in cube cells, limited to the part of the cube the cut leaves visible.
+- The largest-region graph runs a flood fill over the whole world and is much slower than a step on large worlds; use "Measure every" to thin it out, or leave it off.
+- Allow stepping back (Other) stores a compressed change per step so Back works on a live world; it is off by default and limited by the history setting.
 - The left panel sets dimension count, per-axis sizes, the role of each axis (X, Y, Z of the cube, or a slice axis), the fixed coordinates of slice axes, the rule, neighborhood, speed, and cut plane.
 - Size sliders apply when released, because a resize regenerates the world.
 - Worlds are capped at 128,000,000 padded cells, which allows a 6D world up to 20 cells on a side or a 3D world of 500^3. Memory use is about 2 bytes per padded cell plus 4 to 6 bytes per cell for scratch space during all-adjacent steps. A 6D world of 20^6 cells measured 435 MB at peak. The view draws at most 1,000,000 cubes and says so when it has to leave some out.
@@ -80,6 +89,9 @@ The project builds with `target-cpu=native` (see `.cargo/config.toml`), which le
 | `src/sim.rs` | World storage, borders, public simulation API |
 | `src/sim/kernel.rs` | Inner loops: box sums, neighbor counting, random generator |
 | `src/view.rs` | Slice extraction, culling, instance and 2D image generation |
+| `src/frames.rs` | Recording format, file reading and writing, step-back history |
+| `src/clusters.rs` | Largest connected region of each species |
+| `src/app/session.rs` | Recording, playback, edit mode, cell editing, file dialogs |
 | `src/layout.rs` | Dimension, size and axis-role bookkeeping |
 | `src/app.rs` | Application state and egui control panel |
 | `src/scene.rs` | OpenGL scene, camera and rendering |

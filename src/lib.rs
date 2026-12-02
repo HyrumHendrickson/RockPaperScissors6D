@@ -10,6 +10,8 @@
 #![forbid(unsafe_code)]
 
 pub mod app;
+pub mod clusters;
+pub mod frames;
 pub mod layout;
 pub mod scene;
 pub mod sim;

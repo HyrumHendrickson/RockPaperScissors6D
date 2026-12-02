@@ -104,7 +104,7 @@ impl Rng {
     }
 
     #[inline(always)]
-    fn next_u32(&mut self) -> u32 {
+    pub fn next_u32(&mut self) -> u32 {
         let mut x = self.0;
         x ^= x << 13;
         x ^= x >> 17;
@@ -140,6 +140,8 @@ pub struct World {
     pool: Option<Arc<rayon::ThreadPool>>,
     /// Intermediate box sums, kept between steps so they are not allocated every time.
     scratch: Vec<u8>,
+    /// The interior cells without borders, rebuilt on demand and kept so it is not reallocated.
+    compact: Vec<u8>,
 }
 
 impl fmt::Debug for World {
@@ -260,6 +262,7 @@ impl World {
             generation: 0,
             pool: None,
             scratch: Vec::new(),
+            compact: Vec::new(),
         };
         world.randomize();
         Ok(world)
@@ -354,6 +357,90 @@ impl World {
             i += (c + 1) * stride;
         }
         self.cells[i]
+    }
+
+    /// Overrides the generation counter, for example when a saved frame is shown.
+    pub fn set_generation(&mut self, generation: u64) {
+        self.generation = generation;
+    }
+
+    /// Recounts the species after cells were changed from outside.
+    pub fn recount(&mut self) {
+        let counts = kernel::count_species(self.compact_cells());
+        self.counts = counts;
+    }
+
+    /// The interior cells as one array without borders, in row order with axis 0 fastest.
+    pub fn compact_cells(&mut self) -> &[u8] {
+        let total = self.cell_count();
+        self.compact.resize(total, 0);
+        let n0 = self.sizes[0];
+        let (cells, row_starts, compact) = (&self.cells, &self.row_starts, &mut self.compact);
+        match self.pool.clone() {
+            Some(pool) => pool.install(|| kernel::gather_compact(cells, row_starts, n0, compact)),
+            None => kernel::gather_compact(cells, row_starts, n0, compact),
+        }
+        &self.compact
+    }
+
+    /// Packs the world into 2 bits per cell. `out` is resized to `ceil(cells / 4)` bytes.
+    pub fn pack(&mut self, out: &mut Vec<u8>) {
+        let total = self.cell_count();
+        self.compact_cells();
+        out.resize(total.div_ceil(4), 0);
+        let (compact, out) = (&self.compact, out);
+        match self.pool.clone() {
+            Some(pool) => pool.install(|| kernel::pack_cells(compact, out)),
+            None => kernel::pack_cells(compact, out),
+        }
+    }
+
+    /// Replaces every cell with the contents of `packed`, which [`World::pack`] produced for a
+    /// world of the same shape. Returns `false` and changes nothing if the length does not fit.
+    pub fn unpack(&mut self, packed: &[u8]) -> bool {
+        let total = self.cell_count();
+        if packed.len() != total.div_ceil(4) {
+            return false;
+        }
+        self.compact.resize(total.div_ceil(4) * 4, 0);
+        kernel::unpack_cells(packed, &mut self.compact);
+        self.compact.truncate(total);
+        let n0 = self.sizes[0];
+        let (cells, row_starts, compact) = (&mut self.cells, &self.row_starts, &self.compact);
+        match self.pool.clone() {
+            Some(pool) => pool.install(|| kernel::scatter_compact(cells, row_starts, n0, compact)),
+            None => kernel::scatter_compact(cells, row_starts, n0, compact),
+        }
+        self.counts = kernel::count_species(&self.compact);
+        true
+    }
+
+    /// Sets every cell in the box from `lo` to `hi` (inclusive, one coordinate per dimension) to
+    /// `species`. Call [`World::recount`] when done editing.
+    pub fn fill_box(&mut self, lo: &[usize], hi: &[usize], species: u8) {
+        let dims = self.dims();
+        assert!(lo.len() == dims && hi.len() == dims && species < 3, "a box needs one range per dimension");
+        if (0..dims).any(|a| lo[a] > hi[a] || hi[a] >= self.sizes[a]) {
+            return;
+        }
+        let mut c: Vec<usize> = lo[1..].to_vec();
+        loop {
+            let base: usize = (1..dims).map(|a| (c[a - 1] + 1) * self.strides[a]).sum::<usize>();
+            let (a, b) = (base + (lo[0] + 1), base + hi[0] + 2);
+            self.cells[a..b].fill(species);
+            let mut axis = 0;
+            loop {
+                if axis == dims - 1 {
+                    return;
+                }
+                c[axis] += 1;
+                if c[axis] <= hi[axis + 1] {
+                    break;
+                }
+                c[axis] = lo[axis + 1];
+                axis += 1;
+            }
+        }
     }
 
     /// Raw padded cell storage, and the stride of every axis in it.
@@ -736,5 +823,63 @@ mod tests {
         assert_eq!(World::new(&[4, 0, 4], Neighborhood::All, 1).unwrap_err(), WorldError::BadSize(0));
         assert_eq!(World::new(&[4, 513, 4], Neighborhood::All, 1).unwrap_err(), WorldError::BadSize(513));
         assert!(matches!(World::new(&[128; 5], Neighborhood::All, 1), Err(WorldError::TooLarge(_))));
+    }
+
+    #[test]
+    fn pack_and_unpack_round_trip_for_any_shape() {
+        for (sizes, wrap) in [(vec![5, 3, 4], true), (vec![3, 3, 3, 2], false), (vec![7, 1, 2], true)] {
+            let mut a = World::new(&sizes, Neighborhood::All, 3).unwrap();
+            a.set_wrap(wrap);
+            a.randomize();
+            let mut packed = Vec::new();
+            a.pack(&mut packed);
+            assert_eq!(packed.len(), a.cell_count().div_ceil(4));
+            let mut b = World::new(&sizes, Neighborhood::All, 99).unwrap();
+            b.set_wrap(wrap);
+            assert!(b.unpack(&packed));
+            assert_eq!(a.counts(), b.counts());
+            assert_eq!(a.compact_cells(), b.compact_cells());
+            // A world restored from a frame steps exactly like the original.
+            a.reseed(5);
+            b.reseed(5);
+            let rule = Rule::Threshold { min_neighbors: 3 };
+            a.step(rule);
+            b.step(rule);
+            assert_eq!(a.compact_cells(), b.compact_cells());
+        }
+    }
+
+    #[test]
+    fn unpack_rejects_a_frame_of_the_wrong_size() {
+        let mut w = World::new(&[4, 4, 4], Neighborhood::All, 1).unwrap();
+        assert!(!w.unpack(&[0; 3]));
+    }
+
+    #[test]
+    fn fill_box_sets_exactly_the_box_and_recount_agrees() {
+        let mut w = World::new(&[5, 4, 3, 2], Neighborhood::All, 1).unwrap();
+        w.randomize();
+        let before = w.compact_cells().to_vec();
+        w.fill_box(&[1, 0, 1, 1], &[3, 2, 2, 1], 2);
+        w.recount();
+        let sizes = w.sizes().to_vec();
+        let mut inside = 0;
+        for (i, &v) in w.compact_cells().to_vec().iter().enumerate() {
+            let c = [i % 5, i / 5 % 4, i / 20 % 3, i / 60];
+            let in_box = (1..=3).contains(&c[0]) && c[1] <= 2 && (1..=2).contains(&c[2]) && c[3] == 1;
+            if in_box {
+                inside += 1;
+                assert_eq!(v, 2);
+            } else {
+                assert_eq!(v, before[i], "cell {c:?} outside the box changed");
+            }
+        }
+        assert_eq!(inside, 3 * 3 * 2);
+        assert_eq!(w.counts().iter().sum::<u32>() as usize, sizes.iter().product::<usize>());
+        let mut brute = [0u32; 3];
+        for &v in w.compact_cells() {
+            brute[v as usize] += 1;
+        }
+        assert_eq!(w.counts(), brute);
     }
 }
