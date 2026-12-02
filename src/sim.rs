@@ -1,8 +1,12 @@
 //! The N-dimensional rock-paper-scissors cellular automaton.
 //!
 //! The world is a box of `d` dimensions (3 to 6), each with its own size, and every axis wraps
-//! around. Each cell is rock (0), paper (1) or scissors (2); paper covers rock, scissors cut
-//! paper and rock crushes scissors, so the predator of species `s` is `(s + 1) % 3`.
+//! around. With three species each cell is rock (0), paper (1) or scissors (2); paper covers rock,
+//! scissors cut paper and rock crushes scissors, so the predator of species `s` is `(s + 1) % 3`.
+//!
+//! A world can also have 5, 7, 9 or 11 species. Species `s` is then beaten by each of the next
+//! `(n - 1) / 2` species, `s + 1` up to `s + (n - 1) / 2`, counting around the cycle, and beats
+//! the same number of species before it. Three species is the special case with one predator.
 //!
 //! # Storage
 //!
@@ -23,8 +27,45 @@ pub const MAX_DIMS: usize = 6;
 pub const MAX_SIZE: usize = 512;
 /// Upper bound on the padded cell count, which keeps memory use and step time sane.
 pub const MAX_PADDED_CELLS: usize = 128_000_000;
+/// Largest number of species a world can have.
+pub const MAX_SPECIES: usize = 11;
+/// The numbers of species a world can have.
+pub const SPECIES_OPTIONS: [usize; 5] = [3, 5, 7, 9, 11];
+/// How many cells hold each species. Entries from the species count on are 0.
+pub type Counts = [u32; MAX_SPECIES];
 /// Border value used when wrap-around is off. It is not a species, so it never beats anything.
-const WALL: u8 = 3;
+const WALL: u8 = 255;
+
+/// How many species beat each species (and are beaten by it) in a world of `species` species.
+pub fn predator_count(species: usize) -> usize {
+    species.saturating_sub(1) / 2
+}
+
+/// True when species `a` eats species `b` in a world of `species` species: `b` is one of the
+/// `(species - 1) / 2` species before `a` in the cycle.
+pub fn eats(species: usize, a: usize, b: usize) -> bool {
+    let gap = (a + species - b) % species;
+    (1..=predator_count(species)).contains(&gap)
+}
+
+/// The largest padded cell count a world of `species` species may have. The all-adjacent step keeps
+/// a few byte arrays per species, so more species leave room for fewer cells.
+pub fn max_padded_cells(species: usize) -> usize {
+    MAX_PADDED_CELLS * 4 / (species + 1)
+}
+
+fn bits_per_cell(species: usize) -> usize {
+    if species <= 4 {
+        2
+    } else {
+        4
+    }
+}
+
+/// Bytes of a packed frame of `cells` cells of a world with `species` species.
+pub fn packed_len(cells: usize, species: usize) -> usize {
+    cells.div_ceil(8 / bits_per_cell(species))
+}
 
 /// Which cells count as neighbors of a cell.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,8 +111,10 @@ pub enum WorldError {
     BadDimensionCount(usize),
     /// A dimension has size 0 or is larger than [`MAX_SIZE`].
     BadSize(usize),
-    /// The padded cell count exceeds [`MAX_PADDED_CELLS`].
+    /// The padded cell count exceeds [`MAX_PADDED_CELLS`] (fewer for more species).
     TooLarge(usize),
+    /// The number of species is not one of [`SPECIES_OPTIONS`].
+    BadSpecies(usize),
 }
 
 impl fmt::Display for WorldError {
@@ -81,7 +124,8 @@ impl fmt::Display for WorldError {
                 write!(f, "{d} dimensions requested, expected {MIN_DIMS} to {MAX_DIMS}")
             }
             WorldError::BadSize(s) => write!(f, "dimension size {s} is not in 1..={MAX_SIZE}"),
-            WorldError::TooLarge(n) => write!(f, "{n} padded cells exceeds the limit of {MAX_PADDED_CELLS}"),
+            WorldError::TooLarge(n) => write!(f, "{n} padded cells is more than this many species allow"),
+            WorldError::BadSpecies(n) => write!(f, "{n} species requested, expected one of {SPECIES_OPTIONS:?}"),
         }
     }
 }
@@ -134,7 +178,8 @@ pub struct World {
     deltas: Vec<isize>,
     rng: Rng,
     wrap: bool,
-    counts: [u32; 3],
+    species: usize,
+    counts: Counts,
     generation: u64,
     /// Worker threads to use. `None` uses every core.
     pool: Option<Arc<rayon::ThreadPool>>,
@@ -150,6 +195,7 @@ impl fmt::Debug for World {
             .field("sizes", &self.sizes)
             .field("neighborhood", &self.neighborhood)
             .field("wrap", &self.wrap)
+            .field("species", &self.species)
             .field("counts", &self.counts)
             .field("generation", &self.generation)
             .finish_non_exhaustive()
@@ -220,8 +266,21 @@ fn build_slabs(sizes: &[usize], strides: &[usize]) -> Vec<Vec<u32>> {
 }
 
 impl World {
-    /// Creates a randomized world with the given size along every dimension.
+    /// Creates a randomized three-species world with the given size along every dimension.
     pub fn new(sizes: &[usize], neighborhood: Neighborhood, seed: u32) -> Result<Self, WorldError> {
+        Self::with_species(sizes, neighborhood, seed, 3)
+    }
+
+    /// Creates a randomized world with `species` species (one of [`SPECIES_OPTIONS`]).
+    pub fn with_species(
+        sizes: &[usize],
+        neighborhood: Neighborhood,
+        seed: u32,
+        species: usize,
+    ) -> Result<Self, WorldError> {
+        if !SPECIES_OPTIONS.contains(&species) {
+            return Err(WorldError::BadSpecies(species));
+        }
         let dims = sizes.len();
         if !(MIN_DIMS..=MAX_DIMS).contains(&dims) {
             return Err(WorldError::BadDimensionCount(dims));
@@ -230,7 +289,7 @@ impl World {
             return Err(WorldError::BadSize(bad));
         }
         let padded = padded_cells(sizes);
-        if padded > MAX_PADDED_CELLS {
+        if padded > max_padded_cells(species) {
             return Err(WorldError::TooLarge(padded));
         }
 
@@ -258,7 +317,8 @@ impl World {
             deltas,
             rng: Rng::new(seed),
             wrap: true,
-            counts: [0; 3],
+            species,
+            counts: [0; MAX_SPECIES],
             generation: 0,
             pool: None,
             scratch: Vec::new(),
@@ -310,9 +370,19 @@ impl World {
         self.deltas = build_deltas(self.dims(), &self.strides, neighborhood);
     }
 
-    /// Number of rock, paper and scissors cells.
-    pub fn counts(&self) -> [u32; 3] {
+    /// Number of species.
+    pub fn species(&self) -> usize {
+        self.species
+    }
+
+    /// Number of cells of each species (rock, paper, scissors with three species).
+    pub fn counts(&self) -> Counts {
         self.counts
+    }
+
+    /// Bytes of a packed frame of this world.
+    pub fn packed_len(&self) -> usize {
+        packed_len(self.cell_count(), self.species)
     }
 
     /// Steps taken since the last [`World::randomize`].
@@ -350,7 +420,8 @@ impl World {
         let seed = self.rng.next_u32();
         let n0 = self.sizes[0];
         let (cells, row_starts) = (&mut self.cells, &self.row_starts);
-        let mut run = || kernel::randomize(cells, row_starts, n0, seed);
+        let species = self.species;
+        let mut run = || kernel::randomize(cells, row_starts, n0, seed, species);
         self.counts = match self.pool.clone() {
             Some(pool) => pool.install(run),
             None => run(),
@@ -393,28 +464,37 @@ impl World {
         &self.compact
     }
 
-    /// Packs the world into 2 bits per cell. `out` is resized to `ceil(cells / 4)` bytes.
+    /// Packs the world into 2 bits per cell (4 bits with more than three species). `out` is
+    /// resized to [`World::packed_len`] bytes.
     pub fn pack(&mut self, out: &mut Vec<u8>) {
-        let total = self.cell_count();
         self.compact_cells();
-        out.resize(total.div_ceil(4), 0);
-        let (compact, out) = (&self.compact, out);
+        out.resize(self.packed_len(), 0);
+        let (compact, out, bits) = (&self.compact, out, bits_per_cell(self.species));
         match self.pool.clone() {
-            Some(pool) => pool.install(|| kernel::pack_cells(compact, out)),
-            None => kernel::pack_cells(compact, out),
+            Some(pool) => pool.install(|| kernel::pack_cells(compact, out, bits)),
+            None => kernel::pack_cells(compact, out, bits),
         }
     }
 
     /// Replaces every cell with the contents of `packed`, which [`World::pack`] produced for a
-    /// world of the same shape. Returns `false` and changes nothing if the length does not fit.
+    /// world of the same shape and species count. Returns `false` and changes nothing if the
+    /// length does not fit or a cell holds a species the world does not have.
     pub fn unpack(&mut self, packed: &[u8]) -> bool {
         let total = self.cell_count();
-        if packed.len() != total.div_ceil(4) {
+        if packed.len() != self.packed_len() {
             return false;
         }
-        self.compact.resize(total.div_ceil(4) * 4, 0);
-        kernel::unpack_cells(packed, &mut self.compact);
-        self.compact.truncate(total);
+        let (bits, species) = (bits_per_cell(self.species), self.species);
+        let per = 8 / bits;
+        let mut compact = std::mem::take(&mut self.compact);
+        compact.resize(packed.len() * per, 0);
+        kernel::unpack_cells(packed, &mut compact, bits);
+        compact.truncate(total);
+        let valid = kernel::all_below(&compact, species as u8);
+        self.compact = compact;
+        if !valid {
+            return false;
+        }
         let n0 = self.sizes[0];
         let (cells, row_starts, compact) = (&mut self.cells, &self.row_starts, &self.compact);
         match self.pool.clone() {
@@ -429,7 +509,10 @@ impl World {
     /// `species`. Call [`World::recount`] when done editing.
     pub fn fill_box(&mut self, lo: &[usize], hi: &[usize], species: u8) {
         let dims = self.dims();
-        assert!(lo.len() == dims && hi.len() == dims && species < 3, "a box needs one range per dimension");
+        assert!(
+            lo.len() == dims && hi.len() == dims && (species as usize) < self.species,
+            "a box needs one range per dimension and a species the world has"
+        );
         if (0..dims).any(|a| lo[a] > hi[a] || hi[a] >= self.sizes[a]) {
             return;
         }
@@ -495,11 +578,45 @@ impl World {
         std::mem::swap(&mut self.cells, &mut self.next);
         self.counts = counts;
         self.generation += 1;
-        counts.contains(&0)
+        counts[..self.species].contains(&0)
     }
 
-    fn step_inner(&mut self, rule: Rule) -> [u32; 3] {
+    fn step_inner(&mut self, rule: Rule) -> Counts {
         let base_seed = self.rng.next_u32();
+        if self.species != 3 {
+            return self.step_many(rule, base_seed);
+        }
+        let three = self.step_three(rule, base_seed);
+        let mut counts = [0; MAX_SPECIES];
+        counts[..3].copy_from_slice(&three);
+        counts
+    }
+
+    /// The step for worlds with more than three species.
+    fn step_many(&mut self, rule: Rule, base_seed: u32) -> Counts {
+        if self.neighborhood == Neighborhood::All {
+            let world = kernel::BoxWorld {
+                sizes: &self.sizes,
+                wrap: self.wrap,
+                rule,
+                cells: &self.cells,
+                row_starts: &self.row_starts,
+            };
+            if self.dims() <= 5 {
+                kernel::box_step_many::<u8>(&world, self.species, &mut self.next, &mut self.scratch, base_seed)
+            } else {
+                kernel::box_step_many::<u16>(&world, self.species, &mut self.next, &mut self.scratch, base_seed)
+            }
+        } else {
+            self.sync_borders();
+            let n0 = self.sizes[0];
+            let (cells, rows, deltas) = (&self.cells, &self.row_starts, &self.deltas);
+            kernel::rows_step_many(cells, rows, deltas, n0, &mut self.next, rule, base_seed, self.species)
+        }
+    }
+
+    /// The step for the classic three species.
+    fn step_three(&mut self, rule: Rule, base_seed: u32) -> [u32; 3] {
         if self.neighborhood == Neighborhood::All {
             // This path works on compact arrays and never reads the borders.
             let world = kernel::BoxWorld {
@@ -641,7 +758,7 @@ mod tests {
         for step in 0..20 {
             let c = world.counts();
             assert_eq!(c.iter().sum::<u32>() as usize, world.cell_count(), "step {step}");
-            let mut tally = [0u32; 3];
+            let mut tally = [0u32; MAX_SPECIES];
             for v in snapshot(&world) {
                 tally[v as usize] += 1;
             }
@@ -708,7 +825,7 @@ mod tests {
                                     "{sizes:?} wrap {wrap} threshold {threshold}"
                                 );
                             }
-                            let mut counts = [0u32; 3];
+                            let mut counts = [0u32; MAX_SPECIES];
                             for &start in &w.row_starts {
                                 for &v in &w.cells[start as usize..start as usize + n0] {
                                     counts[v as usize] += 1;
@@ -811,7 +928,7 @@ mod tests {
         // Make the whole world rock, so paper and scissors are extinct from the start.
         w.cells.iter_mut().for_each(|c| *c = 0);
         assert!(w.step(Rule::Threshold { min_neighbors: 99 }));
-        assert_eq!(w.counts(), [27, 0, 0]);
+        assert_eq!(w.counts()[..3], [27, 0, 0]);
     }
 
     #[test]
@@ -886,10 +1003,309 @@ mod tests {
         }
         assert_eq!(inside, 3 * 3 * 2);
         assert_eq!(w.counts().iter().sum::<u32>() as usize, sizes.iter().product::<usize>());
-        let mut brute = [0u32; 3];
+        let mut brute = [0u32; MAX_SPECIES];
         for &v in w.compact_cells() {
             brute[v as usize] += 1;
         }
         assert_eq!(w.counts(), brute);
+    }
+
+    /// Reference for any species count: every neighbor offset is tested one by one.
+    fn naive_many_step(world: &World, state: &[u8], limit: u32) -> Vec<u8> {
+        let n = world.species();
+        let sizes = world.sizes().to_vec();
+        let dims = sizes.len();
+        let total: usize = sizes.iter().product();
+        let mut offsets: Vec<Vec<isize>> = Vec::new();
+        for k in 0..3usize.pow(dims as u32) {
+            let mut t = k;
+            let v: Vec<isize> = (0..dims)
+                .map(|_| {
+                    let c = (t % 3) as isize - 1;
+                    t /= 3;
+                    c
+                })
+                .collect();
+            let l1: isize = v.iter().map(|c| c.abs()).sum();
+            let keep = match world.neighborhood() {
+                Neighborhood::Faces => l1 == 1,
+                Neighborhood::FacesAndEdges => l1 == 1 || l1 == 2,
+                Neighborhood::All => l1 >= 1,
+            };
+            if keep {
+                offsets.push(v);
+            }
+        }
+        (0..total)
+            .map(|k| {
+                let mut r = k;
+                let c: Vec<usize> = sizes
+                    .iter()
+                    .map(|&m| {
+                        let v = r % m;
+                        r /= m;
+                        v
+                    })
+                    .collect();
+                let me = state[k] as usize;
+                // Neighbors per predator, nearest predator first.
+                let mut per = vec![0u32; n];
+                for o in &offsets {
+                    let mut idx = 0;
+                    let mut mul = 1;
+                    let mut inside = true;
+                    for d in 0..dims {
+                        let x = c[d] as isize + o[d];
+                        let x = if world.wrap() {
+                            x.rem_euclid(sizes[d] as isize)
+                        } else if x < 0 || x >= sizes[d] as isize {
+                            inside = false;
+                            0
+                        } else {
+                            x
+                        };
+                        idx += x as usize * mul;
+                        mul *= sizes[d];
+                    }
+                    if inside {
+                        let other = state[idx] as usize;
+                        if eats(n, other, me) {
+                            per[other] += 1;
+                        }
+                    }
+                }
+                let total_pred: u32 = per.iter().sum();
+                if total_pred < limit || total_pred == 0 {
+                    return me as u8;
+                }
+                let mut best = None;
+                for j in 1..=predator_count(n) {
+                    let sp = (me + j) % n;
+                    if best.is_none_or(|(_, b)| per[sp] > b) {
+                        best = Some((sp, per[sp]));
+                    }
+                }
+                best.map_or(me as u8, |(sp, _)| sp as u8)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn species_relations_match_the_specification() {
+        // Three species: the original cycle, each species eats the next one in the cycle.
+        for a in 0..3 {
+            assert!(eats(3, a, (a + 2) % 3));
+            assert!(!eats(3, a, (a + 1) % 3));
+        }
+        // Five species a..e = 0..4 where `x -> y` means x eats y, as specified.
+        let given = [(0, 1), (0, 2), (1, 2), (1, 3), (2, 3), (2, 4), (3, 4), (3, 0), (4, 0), (4, 1)];
+        // The engine indexes the cycle in the opposite direction: letter p is species n - 1 - p.
+        for x in 0..5 {
+            for y in 0..5 {
+                let expect = given.contains(&(x, y));
+                assert_eq!(eats(5, 4 - x, 4 - y), expect, "{x} -> {y}");
+            }
+        }
+        for n in SPECIES_OPTIONS {
+            for a in 0..n {
+                let eaten = (0..n).filter(|&b| eats(n, a, b)).count();
+                assert_eq!(eaten, (n - 1) / 2, "n = {n}");
+                assert!(!eats(n, a, a));
+                for b in 0..n {
+                    assert!(!(eats(n, a, b) && eats(n, b, a)), "n = {n}: {a} and {b}");
+                    if a != b {
+                        assert!(eats(n, a, b) || eats(n, b, a), "n = {n}: {a} and {b}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn many_species_threshold_matches_naive_reference() {
+        let cases: [(usize, &[usize], Neighborhood, u32, bool); 9] = [
+            (5, &[7, 5, 6], Neighborhood::All, 9, true),
+            (5, &[6, 4, 5, 3], Neighborhood::Faces, 2, false),
+            (7, &[5, 4, 4, 3], Neighborhood::All, 25, true),
+            (7, &[8, 3, 4, 3], Neighborhood::FacesAndEdges, 6, false),
+            (9, &[6, 5, 5], Neighborhood::All, 8, true),
+            (9, &[4, 3, 4, 3, 3], Neighborhood::Faces, 1, true),
+            (11, &[7, 5, 6], Neighborhood::All, 12, false),
+            (11, &[5, 4, 3, 3], Neighborhood::FacesAndEdges, 7, true),
+            (5, &[9, 3, 2, 3, 2], Neighborhood::All, 30, true),
+        ];
+        for (n, sizes, nbr, limit, wrap) in cases {
+            let mut world = World::with_species(sizes, nbr, 777, n).unwrap();
+            world.set_wrap(wrap);
+            for step in 0..4 {
+                let before = snapshot(&world);
+                let expect = naive_many_step(&world, &before, limit);
+                world.step(Rule::Threshold { min_neighbors: limit });
+                assert_eq!(snapshot(&world), expect, "n {n} {sizes:?} {nbr:?} step {step}");
+            }
+            let mut brute = [0u32; MAX_SPECIES];
+            for v in snapshot(&world) {
+                brute[v as usize] += 1;
+            }
+            assert_eq!(world.counts(), brute);
+        }
+    }
+
+    #[test]
+    fn many_species_result_does_not_depend_on_thread_count() {
+        for n in [5, 9] {
+            for rule in [Rule::RandomNeighbor { win_chance: 0.7 }, Rule::Threshold { min_neighbors: 20 }] {
+                let run = |threads: usize| {
+                    let mut w = World::with_species(&[24, 20, 10, 4], Neighborhood::All, 99, n).unwrap();
+                    w.set_threads(threads);
+                    for _ in 0..3 {
+                        w.step(rule);
+                    }
+                    (snapshot(&w), w.counts())
+                };
+                let one = run(1);
+                assert_eq!(one, run(3), "{n} {rule:?}");
+                assert_eq!(one, run(8), "{n} {rule:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn many_species_random_rule_converts_with_the_expected_probability() {
+        // A cell converts into predator `p` with probability `(neighbors holding p) / N * win`.
+        for n in [5, 7, 11] {
+            for neighborhood in [Neighborhood::All, Neighborhood::Faces] {
+                let mut base = World::with_species(&[9, 7, 6, 5], neighborhood, 5, n).unwrap();
+                base.set_wrap(true);
+                let win = 0.5f64;
+                let before = snapshot(&base);
+                let sizes = base.sizes().to_vec();
+                // Expected conversions per (cell, new species) from the naive neighbor counts.
+                let mut expected = vec![0.0f64; before.len() * n];
+                let mut variance = 0.0f64;
+                for (k, &me) in before.iter().enumerate() {
+                    // Each neighbor is counted through the reference with limit 1 on copies of the cell.
+                    let mut counts = vec![0u32; n];
+                    let mut total_n = 0u32;
+                    let mut r = k;
+                    let c: Vec<usize> = sizes
+                        .iter()
+                        .map(|&m| {
+                            let v = r % m;
+                            r /= m;
+                            v
+                        })
+                        .collect();
+                    let dims = sizes.len();
+                    for o in 0..3usize.pow(dims as u32) {
+                        let mut t = o;
+                        let v: Vec<isize> = (0..dims)
+                            .map(|_| {
+                                let x = (t % 3) as isize - 1;
+                                t /= 3;
+                                x
+                            })
+                            .collect();
+                        let l1: isize = v.iter().map(|x| x.abs()).sum();
+                        let keep = match neighborhood {
+                            Neighborhood::Faces => l1 == 1,
+                            Neighborhood::FacesAndEdges => l1 == 1 || l1 == 2,
+                            Neighborhood::All => l1 >= 1,
+                        };
+                        if !keep {
+                            continue;
+                        }
+                        total_n += 1;
+                        let (mut idx, mut mul) = (0usize, 1usize);
+                        for d in 0..dims {
+                            idx += (c[d] as isize + v[d]).rem_euclid(sizes[d] as isize) as usize * mul;
+                            mul *= sizes[d];
+                        }
+                        let other = before[idx] as usize;
+                        if eats(n, other, me as usize) {
+                            counts[other] += 1;
+                        }
+                    }
+                    for (sp, &cnt) in counts.iter().enumerate() {
+                        let p = cnt as f64 / total_n as f64 * win;
+                        expected[k * n + sp] = p;
+                        variance += p * (1.0 - p);
+                    }
+                }
+                let trials = 60;
+                let mut observed = vec![0.0f64; before.len() * n];
+                for t in 0..trials {
+                    let mut w = base.clone();
+                    w.reseed(2000 + t);
+                    w.step(Rule::RandomNeighbor { win_chance: win as f32 });
+                    for (k, (&a, &b)) in snapshot(&w).iter().zip(&before).enumerate() {
+                        if a != b {
+                            observed[k * n + a as usize] += 1.0;
+                        }
+                    }
+                }
+                let sum_exp: f64 = expected.iter().sum();
+                let sum_obs: f64 = observed.iter().sum::<f64>() / trials as f64;
+                let tolerance = 5.0 * (variance / trials as f64).sqrt() + 1.0;
+                assert!((sum_obs - sum_exp).abs() < tolerance, "n {n} {neighborhood:?}: {sum_obs} vs {sum_exp}");
+                // Conversions only ever go to a species that eats the old one.
+                for (k, &me) in before.iter().enumerate() {
+                    for sp in 0..n {
+                        if !eats(n, sp, me as usize) {
+                            assert_eq!(observed[k * n + sp], 0.0, "cell {k} {me} -> {sp}");
+                        }
+                    }
+                }
+                // Per-predator totals agree with the expected distribution.
+                for sp in 0..n {
+                    let e: f64 = (0..before.len()).map(|k| expected[k * n + sp]).sum();
+                    let o: f64 = (0..before.len()).map(|k| observed[k * n + sp]).sum::<f64>() / trials as f64;
+                    let tol = 5.0 * (variance / trials as f64).sqrt() + 1.0;
+                    assert!((o - e).abs() < tol, "n {n} {neighborhood:?} species {sp}: {o} vs {e}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn many_species_seeding_is_reproducible_and_covers_every_species() {
+        for n in SPECIES_OPTIONS {
+            let a = World::with_species(&[10, 8, 6], Neighborhood::Faces, 4242, n).unwrap();
+            let b = World::with_species(&[10, 8, 6], Neighborhood::Faces, 4242, n).unwrap();
+            assert_eq!(snapshot(&a), snapshot(&b));
+            assert!(a.counts()[..n].iter().all(|&c| c > 0), "n {n}");
+            assert!(a.counts()[n..].iter().all(|&c| c == 0), "n {n}");
+        }
+    }
+
+    #[test]
+    fn many_species_pack_roundtrips_and_validates() {
+        for n in SPECIES_OPTIONS {
+            let mut w = World::with_species(&[7, 5, 6], Neighborhood::All, 3, n).unwrap();
+            w.step(Rule::RandomNeighbor { win_chance: 0.5 });
+            let before = snapshot(&w);
+            let mut packed = Vec::new();
+            w.pack(&mut packed);
+            assert_eq!(packed.len(), w.packed_len());
+            assert_eq!(packed.len(), packed_len(7 * 5 * 6, n));
+            let mut other = World::with_species(&[7, 5, 6], Neighborhood::All, 99, n).unwrap();
+            assert!(other.unpack(&packed));
+            assert_eq!(snapshot(&other), before);
+            assert_eq!(other.counts(), w.counts());
+            if n < 16 {
+                // A 4-bit field holding a value of at least `n` is invalid.
+                let mut bad = packed.clone();
+                bad[0] = (bad[0] & 0xF0) | 0x0F;
+                assert!(!other.unpack(&bad), "n {n}");
+            }
+        }
+    }
+
+    #[test]
+    fn species_count_is_validated_and_limits_the_cell_cap() {
+        assert!(matches!(World::with_species(&[3, 3, 3], Neighborhood::Faces, 1, 4), Err(WorldError::BadSpecies(_))));
+        assert!(matches!(World::with_species(&[3, 3, 3], Neighborhood::Faces, 1, 13), Err(WorldError::BadSpecies(_))));
+        assert!(max_padded_cells(11) < max_padded_cells(5));
+        assert!(max_padded_cells(5) < max_padded_cells(3));
     }
 }

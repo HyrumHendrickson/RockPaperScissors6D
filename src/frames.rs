@@ -20,7 +20,9 @@ use std::io::{self, Read, Write};
 use rayon::prelude::*;
 
 use crate::clusters::UNMEASURED;
-use crate::sim::{padded_cells, Neighborhood, Rule, MAX_DIMS, MAX_PADDED_CELLS, MAX_SIZE, MIN_DIMS};
+use crate::sim::{
+    max_padded_cells, packed_len, padded_cells, Counts, Neighborhood, Rule, MAX_DIMS, MAX_SIZE, MAX_SPECIES, MIN_DIMS,
+};
 
 /// Frames between full keyframes.
 pub const KEY_EVERY: usize = 64;
@@ -66,6 +68,8 @@ impl From<io::Error> for FrameError {
 /// The settings a run was made with.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Header {
+    /// Number of species (3 for files of the older format).
+    pub species: usize,
     /// Length of every axis.
     pub sizes: Vec<usize>,
     /// Whether the edges wrapped around.
@@ -79,7 +83,7 @@ pub struct Header {
 impl Header {
     /// Bytes in one packed frame.
     pub fn packed_len(&self) -> usize {
-        self.sizes.iter().product::<usize>().div_ceil(4)
+        packed_len(self.sizes.iter().product(), self.species)
     }
 }
 
@@ -89,15 +93,15 @@ pub struct Sample {
     /// Generation number of the frame.
     pub generation: u64,
     /// Cells of each species.
-    pub counts: [u32; 3],
+    pub counts: Counts,
     /// Largest region of each species, or [`UNMEASURED`].
-    pub regions: [u32; 3],
+    pub regions: Counts,
 }
 
 impl Sample {
     /// A sample with no region measurement.
-    pub fn new(generation: u64, counts: [u32; 3]) -> Self {
-        Sample { generation, counts, regions: [UNMEASURED; 3] }
+    pub fn new(generation: u64, counts: Counts) -> Self {
+        Sample { generation, counts, regions: [UNMEASURED; MAX_SPECIES] }
     }
 }
 
@@ -201,7 +205,7 @@ impl Recording {
     }
 
     /// Fills in the region measurement of the last frame.
-    pub fn set_last_regions(&mut self, regions: [u32; 3]) {
+    pub fn set_last_regions(&mut self, regions: Counts) {
         if let Some(s) = self.samples.last_mut() {
             s.regions = regions;
         }
@@ -235,6 +239,9 @@ impl Recording {
     /// Writes the recording with every frame in it. The viewer saves with [`crate::replay::ReplayLog`]
     /// instead, which is far smaller; this older layout is still read by the viewer.
     pub fn write_to(&self, w: &mut impl Write) -> io::Result<()> {
+        if self.header.species != 3 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "the older format holds three species only"));
+        }
         w.write_all(MAGIC)?;
         w.write_all(&VERSION.to_le_bytes())?;
         w.write_all(&[self.header.sizes.len() as u8])?;
@@ -258,7 +265,7 @@ impl Recording {
         w.write_all(&(self.len() as u64).to_le_bytes())?;
         for s in &self.samples {
             w.write_all(&s.generation.to_le_bytes())?;
-            for v in s.counts.iter().chain(&s.regions) {
+            for v in s.counts[..3].iter().chain(&s.regions[..3]) {
                 w.write_all(&v.to_le_bytes())?;
             }
         }
@@ -301,7 +308,8 @@ impl Recording {
             }
             sizes.push(s);
         }
-        if sizes.iter().try_fold(1usize, |a, &s| a.checked_mul(s)).is_none() || padded_cells(&sizes) > MAX_PADDED_CELLS
+        if sizes.iter().try_fold(1usize, |a, &s| a.checked_mul(s)).is_none()
+            || padded_cells(&sizes) > max_padded_cells(3)
         {
             return Err(FrameError::Corrupt("the world is too large"));
         }
@@ -328,12 +336,15 @@ impl Recording {
             return Err(FrameError::Corrupt("bad frame count"));
         }
         let frames = frames as usize;
-        let header = Header { sizes, wrap, neighborhood, rule };
+        let header = Header { species: 3, sizes, wrap, neighborhood, rule };
         let mut samples = Vec::with_capacity(frames);
         for _ in 0..frames {
             let b = take(r, SAMPLE_BYTES)?;
             let v = |i: usize| num(&b[8 + 4 * i..12 + 4 * i]) as u32;
-            samples.push(Sample { generation: num(&b[..8]), counts: [v(0), v(1), v(2)], regions: [v(3), v(4), v(5)] });
+            let mut sample = Sample::new(num(&b[..8]), [0; MAX_SPECIES]);
+            sample.counts[..3].copy_from_slice(&[v(0), v(1), v(2)]);
+            sample.regions[..3].copy_from_slice(&[v(3), v(4), v(5)]);
+            samples.push(sample);
         }
         let chunk = |r: &mut dyn Read| -> Result<Vec<u8>, FrameError> {
             let n = num(&take(r, 4)?);
@@ -434,6 +445,7 @@ mod tests {
 
     fn header() -> Header {
         Header {
+            species: 3,
             sizes: vec![5, 4, 3],
             wrap: true,
             neighborhood: Neighborhood::All,
@@ -451,8 +463,9 @@ mod tests {
         let mut rec = Recording::new(h);
         let frames: Vec<Vec<u8>> = (0..n).map(|i| frame(i as u8 + 1, len)).collect();
         for (i, f) in frames.iter().enumerate() {
-            let mut s = Sample::new(i as u64 * 2, [i as u32, 1, 2]);
-            s.regions = [i as u32, 0, 7];
+            let mut s = Sample::new(i as u64 * 2, [0; MAX_SPECIES]);
+            s.counts[..3].copy_from_slice(&[i as u32, 1, 2]);
+            s.regions[..3].copy_from_slice(&[i as u32, 0, 7]);
             rec.push(s, f);
         }
         (rec, frames)
@@ -508,7 +521,7 @@ mod tests {
         let mut f = vec![0u8; 32 * 32 * 32 / 4];
         for i in 0..50 {
             f[i * 7] ^= 1;
-            rec.push(Sample::new(i as u64, [0; 3]), &f);
+            rec.push(Sample::new(i as u64, [0; MAX_SPECIES]), &f);
         }
         assert!(rec.bytes() < 50 * f.len() / 10, "{} bytes", rec.bytes());
     }

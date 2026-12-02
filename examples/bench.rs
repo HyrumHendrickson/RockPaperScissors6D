@@ -145,7 +145,7 @@ fn main() {
             cut_axis: 1,
             cut_mode: CutMode::WholeCube,
             cut_pos: 1,
-            show: [true; 3],
+            show: [true; rps6d::sim::MAX_SPECIES],
         };
         builder.build(&world, &spec); // warm up
         let start = Instant::now();

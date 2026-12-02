@@ -7,10 +7,71 @@
 
 use std::sync::Mutex;
 
-use crate::sim::{World, MAX_DIMS};
+use crate::sim::{World, MAX_DIMS, MAX_SPECIES};
 
 /// Display color of rock, paper and scissors, as linear-ish RGB in 0 to 1.
 pub const SPECIES_COLORS: [[f32; 3]; 3] = [[0.56, 0.60, 0.68], [0.94, 0.89, 0.69], [0.90, 0.28, 0.30]];
+
+const LETTERS: [&str; MAX_SPECIES] = ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K"];
+
+/// The position of species `s` in the order the interface lists it: with three species rock,
+/// paper, scissors; with more, the letters A, B, C and so on, where A eats B and the `k - 1`
+/// letters after it, and so on around the cycle.
+fn listed_at(species: usize, s: usize) -> usize {
+    if species == 3 {
+        s
+    } else {
+        species - 1 - s
+    }
+}
+
+/// The name of species `s` in a world with `species` species.
+pub fn species_name(species: usize, s: usize) -> &'static str {
+    if species == 3 {
+        ["Rock", "Paper", "Scissors"][s]
+    } else {
+        LETTERS[listed_at(species, s)]
+    }
+}
+
+/// The species in the order they are listed, as indices into the world.
+pub fn species_order(species: usize) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..species).collect();
+    order.sort_by_key(|&s| listed_at(species, s));
+    order
+}
+
+/// Display color of species `s` in a world with `species` species, in 0 to 1. With more than three
+/// species the colors go around the hue wheel in listing order, with alternating brightness so that
+/// neighbors in the cycle differ.
+pub fn species_color(species: usize, s: usize) -> [f32; 3] {
+    if species == 3 {
+        return SPECIES_COLORS[s];
+    }
+    let p = listed_at(species, s);
+    let hue = (p as f32 + 0.1) / species as f32;
+    let (sat, val) = if p.is_multiple_of(2) { (0.62, 0.95) } else { (0.78, 0.74) };
+    let h = hue * 6.0;
+    let (i, f) = (h.floor() as usize % 6, h - h.floor());
+    let (v, p0, q, t) = (val, val * (1.0 - sat), val * (1.0 - sat * f), val * (1.0 - sat * (1.0 - f)));
+    match i {
+        0 => [v, t, p0],
+        1 => [q, v, p0],
+        2 => [p0, v, t],
+        3 => [p0, q, v],
+        4 => [t, p0, v],
+        _ => [v, p0, q],
+    }
+}
+
+/// The colors of every species, indexed by species.
+pub fn palette(species: usize) -> [[f32; 3]; MAX_SPECIES] {
+    let mut out = [[0.0; 3]; MAX_SPECIES];
+    for (s, c) in out.iter_mut().enumerate().take(species) {
+        *c = species_color(species, s);
+    }
+    out
+}
 
 /// How the cube is cut along [`ViewSpec::cut_axis`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,7 +98,7 @@ pub struct ViewSpec {
     /// Layer used by the cut, counted from 1.
     pub cut_pos: usize,
     /// Whether rock, paper and scissors are drawn.
-    pub show: [bool; 3],
+    pub show: [bool; MAX_SPECIES],
 }
 
 /// One cube to draw: its center, centered on the middle of the view, and its color.
@@ -167,6 +228,8 @@ pub struct ViewBuilder {
     instances: Vec<Instance>,
     limit: usize,
     truncated: bool,
+    /// Species count of the world the cube was gathered from.
+    species: usize,
 }
 
 impl Default for ViewBuilder {
@@ -178,6 +241,7 @@ impl Default for ViewBuilder {
             instances: Vec::new(),
             limit: MAX_INSTANCES,
             truncated: false,
+            species: 3,
         }
     }
 }
@@ -256,6 +320,8 @@ impl ViewBuilder {
         self.mask.clear();
         self.mask.resize(pxy * (sz + 2), 0);
         let show = spec.show;
+        let colors = palette(world.species());
+        self.species = world.species();
         let layers: Vec<(usize, &mut [u8], &mut [u8])> = self
             .cube
             .chunks_mut(sx * sy)
@@ -298,7 +364,7 @@ impl ViewBuilder {
                     {
                         let vi = (x - 1) + sx * ((y - 1) + sy * (z - 1));
                         let shade = 0.92 + 0.16 * ((vi as u32).wrapping_mul(2_654_435_761) >> 29) as f32 / 7.0;
-                        let base = SPECIES_COLORS[cube[vi] as usize];
+                        let base = colors[cube[vi] as usize];
                         out.push(Instance {
                             position: [(x - 1) as f32 - hx, (y - 1) as f32 - hy, (z - 1) as f32 - hz],
                             color: [base[0] * shade, base[1] * shade, base[2] * shade],
@@ -330,7 +396,8 @@ impl ViewBuilder {
     /// `axis` is the cube axis the layer is perpendicular to and `p` is the layer, counted from 0.
     /// Axis 0 gives a Y by Z image, axis 1 an X by Z image and axis 2 an X by Y image. Hidden
     /// species are drawn dark.
-    pub fn slice_image(&self, axis: usize, p: usize, show: [bool; 3]) -> SliceImage {
+    pub fn slice_image(&self, axis: usize, p: usize, show: [bool; MAX_SPECIES]) -> SliceImage {
+        let colors = palette(self.species);
         let [sx, sy, sz] = self.size;
         let (w, h) = match axis {
             0 => (sy, sz),
@@ -349,7 +416,7 @@ impl ViewBuilder {
                 let s = self.cube[x + sx * (y + sy * z)] as usize;
                 let o = (u + w * v) * 4;
                 let px = if show[s] {
-                    let c = SPECIES_COLORS[s];
+                    let c = colors[s];
                     [(c[0] * 255.0) as u8, (c[1] * 255.0) as u8, (c[2] * 255.0) as u8, 255]
                 } else {
                     [22, 26, 36, 255]
@@ -367,7 +434,14 @@ mod tests {
     use crate::sim::Neighborhood;
 
     fn spec(axes: [usize; 3]) -> ViewSpec {
-        ViewSpec { axes, fixed: [0; MAX_DIMS], cut_axis: 1, cut_mode: CutMode::WholeCube, cut_pos: 1, show: [true; 3] }
+        ViewSpec {
+            axes,
+            fixed: [0; MAX_DIMS],
+            cut_axis: 1,
+            cut_mode: CutMode::WholeCube,
+            cut_pos: 1,
+            show: [true; MAX_SPECIES],
+        }
     }
 
     fn world() -> World {
@@ -419,7 +493,8 @@ mod tests {
         let w = World::new(&[40, 40, 40], Neighborhood::All, 9).unwrap();
         let mut b = ViewBuilder::new();
         let mut s = spec([0, 1, 2]);
-        s.show = [true, true, false];
+        s.show = [true; MAX_SPECIES];
+        s.show[2] = false;
         let n = b.build(&w, &s).len();
         let mut expected = 0;
         let visible = |x: i32, y: i32, z: i32| {
@@ -452,11 +527,12 @@ mod tests {
         let w = world();
         let mut b = ViewBuilder::new();
         let mut s = spec([0, 1, 2]);
-        s.show = [false; 3];
+        s.show = [false; MAX_SPECIES];
         assert!(b.build(&w, &s).is_empty());
-        s.show = [true, false, false];
+        s.show = [false; MAX_SPECIES];
+        s.show[0] = true;
         let n = b.build(&w, &s).len();
-        s.show = [true, true, true];
+        s.show = [true; MAX_SPECIES];
         assert!(n < b.build(&w, &s).len());
     }
 
@@ -470,7 +546,7 @@ mod tests {
         s.cut_axis = 0;
         s.cut_pos = 2;
         b.build(&w, &s);
-        let img = b.slice_image(0, 1, [true; 3]); // Y by Z image of cube layer X = 2
+        let img = b.slice_image(0, 1, [true; MAX_SPECIES]); // Y by Z image of cube layer X = 2
         assert_eq!((img.width, img.height), (6, 5));
         for v in 0..5 {
             for u in 0..6 {
@@ -489,7 +565,7 @@ mod tests {
         let mut b = ViewBuilder::new();
         b.build(&w, &spec([0, 1, 2]));
         let dims = |a| {
-            let i = b.slice_image(a, 0, [true; 3]);
+            let i = b.slice_image(a, 0, [true; MAX_SPECIES]);
             (i.width, i.height, i.rgba.len())
         };
         assert_eq!(dims(0), (6, 7, 6 * 7 * 4));
@@ -544,6 +620,32 @@ mod tests {
                 t += 0.002;
             }
             assert_eq!(pick(size, o, d, vis), expect, "ray from {o:?}");
+        }
+    }
+
+    #[test]
+    fn colors_names_and_order_for_every_species_count() {
+        use crate::sim::SPECIES_OPTIONS;
+        assert_eq!([species_name(3, 0), species_name(3, 1), species_name(3, 2)], ["Rock", "Paper", "Scissors"]);
+        assert_eq!(species_order(3), vec![0, 1, 2]);
+        for n in SPECIES_OPTIONS {
+            let order = species_order(n);
+            let mut seen = order.clone();
+            seen.sort_unstable();
+            assert_eq!(seen, (0..n).collect::<Vec<_>>());
+            if n > 3 {
+                let letters: Vec<&str> = order.iter().map(|&s| species_name(n, s)).collect();
+                assert_eq!(letters, ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K"][..n].to_vec());
+            }
+            // Every color is valid and no two are alike.
+            let colors = palette(n);
+            for a in 0..n {
+                assert!(colors[a].iter().all(|v| (0.0..=1.0).contains(v)), "{n} species, color {a}");
+                for b in a + 1..n {
+                    let gap: f32 = (0..3).map(|i| (colors[a][i] - colors[b][i]).abs()).sum();
+                    assert!(gap > 0.12, "{n} species: colors {a} and {b} are too alike ({gap})");
+                }
+            }
         }
     }
 }

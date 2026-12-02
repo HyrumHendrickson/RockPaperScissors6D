@@ -13,6 +13,7 @@ A native desktop simulator of the cyclic rock-paper-scissors cellular automaton 
 - Two update rules:
   - **Random neighbor**: each cell picks one random neighbor; if that neighbor beats it, the cell is converted with a configurable probability.
   - **Threshold**: a cell is converted deterministically when at least N neighbors beat it.
+- 3, 5, 7, 9 or 11 colors. Each color eats the next (n-1)/2 colors around the cycle, so 3 is rock, paper, scissors and 5 gives A eats B and C, B eats C and D, and so on. Changing the colors starts a new world; more colors allow fewer cells (4 bits per cell and more step buffers).
 - Three neighborhoods: faces only (2d), faces and edges, or all adjacent cells (3^d - 1, up to 728 in 6D).
 - Multithreaded stepping (rayon) with results independent of thread count for a given seed.
 - Graphs of population and of the largest connected region of each species, each switchable; a graph that is off costs nothing.
@@ -90,6 +91,7 @@ The project builds with `target-cpu=native` (see `.cargo/config.toml`), which le
 | --- | --- |
 | `src/sim.rs` | World storage, borders, public simulation API |
 | `src/sim/kernel.rs` | Inner loops: box sums, neighbor counting, random generator |
+| `src/sim/kernel/many.rs` | The same loops for 5 to 11 colors: one count per predator, decided relative to the cell's own color |
 | `src/view.rs` | Slice extraction, culling, instance and 2D image generation |
 | `src/frames.rs` | Frames kept in memory for playback, the older full-frame file format, step-back history |
 | `src/replay.rs` | The saved-run format: seed, settings, event log, and the replayer that rebuilds frames from it |

@@ -16,18 +16,21 @@
 //! File layout (little endian): the magic `RPS6DRPL`, the version, the length of the payload
 //! before compression, and the payload compressed with LZ4. The payload is made of variable
 //! length integers: setup, optional start frame, ops, then the measurements, each stored as a
-//! difference from the frame before.
+//! difference from the frame before. Version 1 files have three species and no species field.
 
 use std::io::{self, Read, Write};
 use std::time::{Duration, Instant};
 
 use crate::clusters::UNMEASURED;
 use crate::frames::{FrameError, Header, Recording, Sample};
-use crate::sim::{padded_cells, Neighborhood, Rule, World, MAX_DIMS, MAX_PADDED_CELLS, MAX_SIZE, MIN_DIMS};
+use crate::sim::{
+    max_padded_cells, packed_len, padded_cells, Counts, Neighborhood, Rule, World, MAX_DIMS, MAX_SIZE, MAX_SPECIES,
+    MIN_DIMS, SPECIES_OPTIONS,
+};
 
 /// The first eight bytes of a file made by this module.
 pub const MAGIC: &[u8; 8] = b"RPS6DRPL";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const FIXED_BYTES: u64 = 8 + 4 + 8;
 /// Largest payload accepted, before compression.
 const MAX_PAYLOAD: u64 = 1 << 30;
@@ -64,6 +67,8 @@ pub struct Setup {
     pub app_version: String,
     /// When the recording started, in seconds since 1970.
     pub created: u64,
+    /// Number of species.
+    pub species: usize,
     /// Length of every axis.
     pub sizes: Vec<usize>,
     /// The seed the world was created or last randomized with.
@@ -102,6 +107,7 @@ impl Setup {
         Setup {
             app_version: env!("CARGO_PKG_VERSION").to_string(),
             created,
+            species: world.species(),
             sizes: world.sizes().to_vec(),
             seed,
             generation: world.generation(),
@@ -116,6 +122,7 @@ impl Setup {
     /// The settings in the form a [`Recording`] keeps them.
     pub fn header(&self) -> Header {
         Header {
+            species: self.species,
             sizes: self.sizes.clone(),
             wrap: self.params.wrap,
             neighborhood: self.params.neighborhood,
@@ -133,7 +140,9 @@ fn is_fresh(world: &mut World, seed: u32) -> bool {
     if world.generation() != 0 {
         return false;
     }
-    let Ok(mut probe) = World::new(world.sizes(), world.neighborhood(), seed) else { return false };
+    let Ok(mut probe) = World::with_species(world.sizes(), world.neighborhood(), seed, world.species()) else {
+        return false;
+    };
     if probe.rng_state() != world.rng_state() {
         return false;
     }
@@ -182,8 +191,8 @@ impl Op {
 /// What was measured at a frame, apart from the generation, which a replay works out itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Measured {
-    counts: [u32; 3],
-    regions: [u32; 3],
+    counts: Counts,
+    regions: Counts,
 }
 
 /// A run being recorded, or one that was read from a file.
@@ -251,19 +260,25 @@ impl ReplayLog {
 
     /// Notes a frame. Call it after the step or edit that produced it.
     pub fn push_frame(&mut self, s: &Sample) {
-        debug_assert_eq!(s.counts.iter().map(|&c| c as usize).sum::<usize>(), self.setup.cells());
+        let n = self.setup.species;
+        debug_assert_eq!(s.counts[..n].iter().map(|&c| c as usize).sum::<usize>(), self.setup.cells());
+        // Entries past the species count mean nothing; keep them the same as after a round trip.
+        let (mut counts, mut regions) = ([0; MAX_SPECIES], [UNMEASURED; MAX_SPECIES]);
+        counts[..n].copy_from_slice(&s.counts[..n]);
+        regions[..n].copy_from_slice(&s.regions[..n]);
         self.ops.push(Op::Frame);
-        self.measured.push(Measured { counts: s.counts, regions: s.regions });
+        self.measured.push(Measured { counts, regions });
         self.bytes += 12;
     }
 
     /// Notes an edit. Only [`Op::Fill`] and [`Op::Randomize`] are edits. A fill that lies outside
-    /// the world changed nothing, so it is not noted.
+    /// the world, or paints a species the world does not have, changed nothing, so it is not noted.
     pub fn push_edit(&mut self, op: Op) {
         debug_assert!(matches!(op, Op::Fill { .. } | Op::Randomize(_)));
-        if let Op::Fill { lo, hi, .. } = &op {
+        if let Op::Fill { lo, hi, species } = &op {
             let sizes = &self.setup.sizes;
-            if lo.len() != sizes.len()
+            if *species as usize >= self.setup.species
+                || lo.len() != sizes.len()
                 || hi.len() != sizes.len()
                 || (0..sizes.len()).any(|a| lo[a] > hi[a] || hi[a] >= sizes[a])
             {
@@ -333,6 +348,7 @@ impl ReplayLog {
         for &n in &s.sizes {
             put(&mut o, n as u64);
         }
+        o.push(s.species as u8);
         put(&mut o, s.seed as u64);
         put(&mut o, s.generation);
         put(&mut o, s.rng as u64);
@@ -401,8 +417,9 @@ impl ReplayLog {
         put(&mut o, ops.len() as u64);
         o.extend_from_slice(&ops);
 
-        // The third count follows from the other two. Everything is a difference from the frame before.
-        let (mut counts, mut regions) = ([0i64; 2], [0u64; 3]);
+        // The last count follows from the others. Everything is a difference from the frame before.
+        let n = s.species;
+        let (mut counts, mut regions) = (vec![0i64; n - 1], vec![0u64; n]);
         for m in &self.measured {
             for (last, &now) in counts.iter_mut().zip(&m.counts) {
                 put(&mut o, zigzag(now as i64 - *last));
@@ -435,7 +452,8 @@ impl ReplayLog {
         if bytes.len() < FIXED_BYTES as usize || &bytes[..8] != MAGIC {
             return Err(FrameError::Corrupt("wrong file type"));
         }
-        if bytes[8..12] != VERSION.to_le_bytes() {
+        let version = u32::from_le_bytes(bytes[8..12].try_into().expect("four bytes"));
+        if !(1..=VERSION).contains(&version) {
             return Err(FrameError::Corrupt("unknown version"));
         }
         let raw = u64::from_le_bytes(bytes[12..20].try_into().expect("eight bytes"));
@@ -448,10 +466,10 @@ impl ReplayLog {
         if payload.len() as u64 != raw {
             return Err(FrameError::Corrupt("the data has the wrong length"));
         }
-        Self::parse(&payload)
+        Self::parse(&payload, version)
     }
 
-    fn parse(payload: &[u8]) -> Result<Self, FrameError> {
+    fn parse(payload: &[u8], version: u32) -> Result<Self, FrameError> {
         let mut c = Cursor { bytes: payload, at: 0 };
         let text = c.varint()?;
         if text > MAX_VERSION_TEXT {
@@ -471,7 +489,12 @@ impl ReplayLog {
             }
             sizes.push(n as usize);
         }
-        if sizes.iter().try_fold(1usize, |a, &s| a.checked_mul(s)).is_none() || padded_cells(&sizes) > MAX_PADDED_CELLS
+        let species = if version >= 2 { c.byte()? as usize } else { 3 };
+        if !SPECIES_OPTIONS.contains(&species) {
+            return Err(FrameError::Corrupt("bad species count"));
+        }
+        if sizes.iter().try_fold(1usize, |a, &s| a.checked_mul(s)).is_none()
+            || padded_cells(&sizes) > max_padded_cells(species)
         {
             return Err(FrameError::Corrupt("the world is too large"));
         }
@@ -490,7 +513,7 @@ impl ReplayLog {
             0 => Start::Seeded,
             1 => {
                 let n = c.varint()?;
-                if n != cells.div_ceil(4) as u64 {
+                if n != packed_len(cells, species) as u64 {
                     return Err(FrameError::Corrupt("the start frame has the wrong length"));
                 }
                 Start::Frame(c.take(n as usize)?.to_vec())
@@ -500,6 +523,7 @@ impl ReplayLog {
         let setup = Setup {
             app_version,
             created,
+            species,
             sizes,
             seed,
             generation,
@@ -524,7 +548,7 @@ impl ReplayLog {
                 }
                 2 => {
                     let species = o.byte()?;
-                    if species > 2 {
+                    if species as usize >= setup.species {
                         return Err(FrameError::Corrupt("bad species"));
                     }
                     let (mut lo, mut hi) = (Vec::new(), Vec::new());
@@ -552,27 +576,31 @@ impl ReplayLog {
         }
 
         let mut measured = Vec::with_capacity(frames as usize);
-        let (mut counts, mut regions) = ([0i64; 2], [0u64; 3]);
+        let n = species;
+        let (mut counts, mut regions) = (vec![0i64; n - 1], vec![0u64; n]);
         for _ in 0..frames {
             for v in &mut counts {
                 *v = v.checked_add(unzigzag(c.varint()?)).ok_or(FrameError::Corrupt("a count is out of range"))?;
             }
-            let third = cells as i64 - counts[0] - counts[1];
-            if counts.iter().any(|&v| v < 0) || third < 0 {
+            let last = cells as i64 - counts.iter().sum::<i64>();
+            if counts.iter().any(|&v| v < 0) || last < 0 {
                 return Err(FrameError::Corrupt("the counts do not add up"));
             }
-            let mut out = [UNMEASURED; 3];
-            for i in 0..3 {
-                let e = (regions[i] as i64).checked_add(unzigzag(c.varint()?)).unwrap_or(-1);
+            let mut m = Measured { counts: [0; MAX_SPECIES], regions: [UNMEASURED; MAX_SPECIES] };
+            for (i, &v) in counts.iter().chain(&[last]).enumerate() {
+                m.counts[i] = v as u32;
+            }
+            for (i, region) in regions.iter_mut().enumerate().take(n) {
+                let e = (*region as i64).checked_add(unzigzag(c.varint()?)).unwrap_or(-1);
                 if !(0..=u32::MAX as i64).contains(&e) {
                     return Err(FrameError::Corrupt("a region size is out of range"));
                 }
-                regions[i] = e as u64;
+                *region = e as u64;
                 if e != 0 {
-                    out[i] = (e - 1) as u32;
+                    m.regions[i] = (e - 1) as u32;
                 }
             }
-            measured.push(Measured { counts: [counts[0] as u32, counts[1] as u32, third as u32], regions: out });
+            measured.push(m);
         }
         let bytes = payload.len();
         Ok(ReplayLog { params: setup.params, setup, ops, measured, bytes })
@@ -710,7 +738,7 @@ impl Replayer {
     /// Sets up the starting world of `log`.
     pub fn new(log: ReplayLog) -> Result<Self, FrameError> {
         let s = &log.setup;
-        let mut world = World::new(&s.sizes, s.params.neighborhood, s.seed)
+        let mut world = World::with_species(&s.sizes, s.params.neighborhood, s.seed, s.species)
             .map_err(|_| FrameError::Corrupt("the world in this file cannot be created"))?;
         world.set_wrap(s.params.wrap);
         match &s.start {
@@ -827,7 +855,11 @@ mod tests {
 
     impl Live {
         fn new(sizes: &[usize], seed: u32, params: Params, warm_up: usize) -> Self {
-            let mut world = World::new(sizes, params.neighborhood, seed).unwrap();
+            Self::with_species(sizes, seed, params, warm_up, 3)
+        }
+
+        fn with_species(sizes: &[usize], seed: u32, params: Params, warm_up: usize, species: usize) -> Self {
+            let mut world = World::with_species(sizes, params.neighborhood, seed, species).unwrap();
             world.set_wrap(params.wrap);
             for _ in 0..warm_up {
                 world.step(params.rule);
@@ -909,6 +941,50 @@ mod tests {
     }
 
     #[test]
+    fn more_colors_replay_through_edits_and_a_file() {
+        for species in [5usize, 7, 11] {
+            for warm_up in [0, 3] {
+                let mut live = Live::with_species(
+                    &[6, 5, 4, 3],
+                    808,
+                    params(Rule::RandomNeighbor { win_chance: 0.6 }),
+                    warm_up,
+                    species,
+                );
+                assert_eq!(live.log.setup().species, species);
+                for i in 0..30 {
+                    match i {
+                        6 => live.params.rule = Rule::Threshold { min_neighbors: 25 },
+                        10 => live.edit(Op::Fill {
+                            lo: vec![0, 0, 0, 0],
+                            hi: vec![2, 2, 1, 1],
+                            species: species as u8 - 1,
+                        }),
+                        14 => live.edit(Op::Randomize(31)),
+                        _ => {}
+                    }
+                    live.step(i % 2 == 0);
+                }
+                live.check(&live.log.replay().unwrap());
+
+                let mut bytes = Vec::new();
+                live.log.write_to(&mut bytes).unwrap();
+                let back = ReplayLog::read_from(&mut &bytes[..], bytes.len() as u64).unwrap();
+                assert_eq!(back.setup().species, species);
+                live.check(&back.replay().unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn a_fill_with_a_species_beyond_the_count_is_ignored() {
+        let mut live = Live::with_species(&[5, 4, 3], 1, params(Rule::Threshold { min_neighbors: 9 }), 0, 5);
+        let ops = live.log.bytes();
+        live.log.push_edit(Op::Fill { lo: vec![0, 0, 0], hi: vec![1, 1, 1], species: 5 });
+        assert_eq!(live.log.bytes(), ops);
+    }
+
+    #[test]
     fn automatic_reseeds_replay_exactly() {
         // A tiny world with a fast rule dies out over and over.
         let mut live = Live::new(&[3, 3, 3], 5, params(Rule::RandomNeighbor { win_chance: 1.0 }), 0);
@@ -952,13 +1028,16 @@ mod tests {
             live.world.step(live.params.rule);
             live.log.push_step();
             let mut s = sample(&live.world);
-            s.regions = if i % 2 == 0 { [i, 1 + i, u32::MAX - 1] } else { [UNMEASURED; 3] };
+            s.regions = [UNMEASURED; MAX_SPECIES];
+            if i % 2 == 0 {
+                s.regions[..3].copy_from_slice(&[i, 1 + i, u32::MAX - 1]);
+            }
             live.log.push_frame(&s);
         }
         let back = ReplayLog::decode(&live.log.encode()).unwrap();
         assert_eq!(back.measured, live.log.measured);
-        assert_eq!(back.measured[1].regions, [0, 1, u32::MAX - 1]);
-        assert_eq!(back.measured[2].regions, [UNMEASURED; 3]);
+        assert_eq!(back.measured[1].regions[..3], [0, 1, u32::MAX - 1]);
+        assert_eq!(back.measured[2].regions, [UNMEASURED; MAX_SPECIES]);
     }
 
     #[test]

@@ -22,7 +22,10 @@ use std::ops::{Add, Sub};
 
 use rayon::prelude::*;
 
-use super::Rule;
+use super::{Counts, Rule, MAX_SPECIES};
+
+mod many;
+pub(super) use many::{box_step_many, rows_step_many};
 
 /// Cells per unit of parallel work, and the target size of a cache-resident block.
 pub(super) const TASK_CELLS: usize = 16_384;
@@ -87,12 +90,12 @@ impl LaneRng {
         }
     }
 
-    /// Fills `out` with uniformly random species.
-    pub(super) fn fill_species(&mut self, out: &mut [u8]) {
+    /// Fills `out` with uniformly random species, `species` of them.
+    pub(super) fn fill_species(&mut self, out: &mut [u8], species: usize) {
         for block in out.chunks_mut(LANES) {
             self.advance();
             for (o, &x) in block.iter_mut().zip(&self.state) {
-                *o = (((scramble(x) >> 8) * 3) >> 24) as u8;
+                *o = (((scramble(x) >> 8) * species as u32) >> 24) as u8;
             }
         }
     }
@@ -339,24 +342,31 @@ fn add_counts(a: [u32; 3], b: [u32; 3]) -> [u32; 3] {
     [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
 }
 
+fn add_all(mut a: Counts, b: Counts) -> Counts {
+    for (x, y) in a.iter_mut().zip(b) {
+        *x += y;
+    }
+    a
+}
+
 /// Fills every interior cell with a random species and returns the species counts.
-pub(super) fn randomize(cells: &mut [u8], row_starts: &[u32], n0: usize, base_seed: u32) -> [u32; 3] {
+pub(super) fn randomize(cells: &mut [u8], row_starts: &[u32], n0: usize, base_seed: u32, species: usize) -> Counts {
     let ranges = even_ranges(row_starts.len(), (TASK_CELLS / n0).max(1));
     split_rows(cells, row_starts, n0, &ranges)
         .into_par_iter()
         .map(|(task, lo, piece)| {
             let mut rng = LaneRng::new(task_seed(base_seed, task));
-            let mut counts = [0u32; 3];
+            let mut counts = [0u32; MAX_SPECIES];
             for &start in &row_starts[ranges[task].clone()] {
                 let row = &mut piece[start as usize - lo..][..n0];
-                rng.fill_species(row);
+                rng.fill_species(row, species);
                 for &v in row.iter() {
                     counts[v as usize] += 1;
                 }
             }
             counts
         })
-        .reduce(|| [0; 3], add_counts)
+        .reduce(|| [0; MAX_SPECIES], add_all)
 }
 
 /// Copies the interior cells, row by row, into the compact array `out` (no borders).
@@ -381,26 +391,34 @@ pub(super) fn scatter_compact(cells: &mut [u8], row_starts: &[u32], n0: usize, c
     });
 }
 
-/// How many cells of each species the compact array holds.
-pub(super) fn count_species(compact: &[u8]) -> [u32; 3] {
+/// How many cells of each species the compact array holds. Every value must be below `MAX_SPECIES`.
+pub(super) fn count_species(compact: &[u8]) -> Counts {
     compact
         .par_chunks(TASK_CELLS * 4)
         .map(|chunk| {
-            let rock = chunk.iter().filter(|&&v| v == 0).count() as u32;
-            let paper = chunk.iter().filter(|&&v| v == 1).count() as u32;
-            [rock, paper, chunk.len() as u32 - rock - paper]
+            let mut counts = [0u32; MAX_SPECIES];
+            for &v in chunk {
+                counts[(v as usize).min(MAX_SPECIES - 1)] += 1;
+            }
+            counts
         })
-        .reduce(|| [0; 3], add_counts)
+        .reduce(|| [0; MAX_SPECIES], add_all)
 }
 
-/// Packs a compact array into 2 bits per cell, four cells to a byte, lowest bits first.
-pub(super) fn pack_cells(compact: &[u8], out: &mut [u8]) {
+/// True when every cell is below `limit`.
+pub(super) fn all_below(compact: &[u8], limit: u8) -> bool {
+    compact.par_chunks(TASK_CELLS * 4).all(|chunk| chunk.iter().all(|&v| v < limit))
+}
+
+/// Packs a compact array into `bits` bits per cell (2 or 4), lowest bits first.
+pub(super) fn pack_cells(compact: &[u8], out: &mut [u8], bits: usize) {
+    let per = 8 / bits;
     out.par_chunks_mut(TASK_CELLS).enumerate().for_each(|(i, chunk)| {
-        let source = &compact[(i * TASK_CELLS * 4).min(compact.len())..];
-        for (byte, quad) in chunk.iter_mut().zip(source.chunks(4)) {
+        let source = &compact[(i * TASK_CELLS * per).min(compact.len())..];
+        for (byte, group) in chunk.iter_mut().zip(source.chunks(per)) {
             let mut b = 0u8;
-            for (k, &c) in quad.iter().enumerate() {
-                b |= c << (2 * k);
+            for (k, &c) in group.iter().enumerate() {
+                b |= c << (bits * k);
             }
             *byte = b;
         }
@@ -408,11 +426,13 @@ pub(super) fn pack_cells(compact: &[u8], out: &mut [u8]) {
 }
 
 /// The reverse of [`pack_cells`].
-pub(super) fn unpack_cells(packed: &[u8], compact: &mut [u8]) {
-    compact.par_chunks_mut(TASK_CELLS * 4).enumerate().for_each(|(i, chunk)| {
-        for (quad, &byte) in chunk.chunks_mut(4).zip(&packed[i * TASK_CELLS..]) {
-            for (k, c) in quad.iter_mut().enumerate() {
-                *c = (byte >> (2 * k)) & 3;
+pub(super) fn unpack_cells(packed: &[u8], compact: &mut [u8], bits: usize) {
+    let per = 8 / bits;
+    let mask = (1u8 << bits) - 1;
+    compact.par_chunks_mut(TASK_CELLS * per).enumerate().for_each(|(i, chunk)| {
+        for (group, &byte) in chunk.chunks_mut(per).zip(&packed[i * TASK_CELLS..]) {
+            for (k, c) in group.iter_mut().enumerate() {
+                *c = (byte >> (bits * k)) & mask;
             }
         }
     });

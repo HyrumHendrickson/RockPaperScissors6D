@@ -95,10 +95,10 @@ impl App {
 
     // ---------- Measurements ----------
 
-    fn measure_regions(&mut self) -> [u32; 3] {
+    fn measure_regions(&mut self) -> Counts {
         let sizes = self.world.sizes().to_vec();
-        let wrap = self.world.wrap();
-        clusters::largest_regions(self.world.compact_cells(), &sizes, wrap)
+        let (wrap, species) = (self.world.wrap(), self.species);
+        clusters::largest_regions(self.world.compact_cells(), &sizes, wrap, species)
     }
 
     /// True when anything needs a [`Sample`] of every step.
@@ -119,7 +119,7 @@ impl App {
             }
             s.regions = self.last_regions;
         } else {
-            self.last_regions = [UNMEASURED; 3];
+            self.last_regions = [UNMEASURED; MAX_SPECIES];
             self.regions_wait = 0;
         }
         s
@@ -272,13 +272,15 @@ impl App {
     /// Shows `rec` from its first frame.
     pub fn load_playback(&mut self, rec: Recording, name: String) -> Result<(), String> {
         let header = rec.header().clone();
-        let mut world = World::new(&header.sizes, header.neighborhood, seed()).map_err(|e| e.to_string())?;
+        let mut world = World::with_species(&header.sizes, header.neighborhood, seed(), header.species)
+            .map_err(|e| e.to_string())?;
         world.set_wrap(header.wrap);
         if !self.layout.set_shape(&header.sizes) {
             return Err("the world in this file does not fit the limits".to_string());
         }
         self.stop_recording();
         self.world = world;
+        self.species = header.species;
         self.size_edit = [1; MAX_DIMS];
         self.size_edit[..header.sizes.len()].copy_from_slice(&header.sizes);
         self.apply_header(&header);
@@ -521,7 +523,8 @@ impl App {
             return;
         }
         let species = self.world.get(&self.cube_to_world(c));
-        let new = (species + if forward { 1 } else { 2 }) % 3;
+        let n = self.species;
+        let new = (species as usize + if forward { 1 } else { n - 1 }) % n;
         let bounds = self.cut_bounds();
         let (mut lo, mut hi) = ([0; 3], [0; 3]);
         for a in 0..3 {
@@ -538,7 +541,7 @@ impl App {
             lo_w[axes[a]] = lo[a];
             hi_w[axes[a]] = hi[a];
         }
-        self.edit(Op::Fill { lo: lo_w, hi: hi_w, species: new });
+        self.edit(Op::Fill { lo: lo_w, hi: hi_w, species: new as u8 });
     }
 
     /// A click in the 3D view: the ray from the camera through the cursor, in cube coordinates.
@@ -749,15 +752,16 @@ impl App {
                     });
             });
             ui.horizontal(|ui| {
-                for (s, name) in SPECIES_NAMES.iter().enumerate() {
-                    if ui.button(*name).clicked() {
+                let n = self.species;
+                for s in species_order(n) {
+                    if ui.button(species_name(n, s)).clicked() {
                         self.fill(self.fill_scope, s as u8);
                     }
                 }
             });
         });
         ui.label(
-            egui::RichText::new("Click a cell to cycle it: left goes rock, paper, scissors; right goes back. Works in the 3D view and the cross-section.")
+            egui::RichText::new("Click a cell to cycle it through the colors in the order listed; right click goes back. Works in the 3D view and the cross-section.")
                 .small()
                 .weak(),
         );
@@ -798,7 +802,8 @@ fn params_lines(sizes: &[usize], wrap: bool, neighborhood: Neighborhood, rule: R
 
 /// The settings of a run read from an older file, which holds no seed.
 fn header_lines(h: &Header) -> Vec<String> {
-    let mut lines = params_lines(&h.sizes, h.wrap, h.neighborhood, h.rule);
+    let mut lines = vec![format!("Colors: {}", h.species)];
+    lines.extend(params_lines(&h.sizes, h.wrap, h.neighborhood, h.rule));
     lines.push("Seed: not stored in this older file".to_string());
     lines
 }
@@ -806,7 +811,7 @@ fn header_lines(h: &Header) -> Vec<String> {
 /// The settings of a run read from a file made by this version.
 fn setup_lines(s: &Setup, changes: usize) -> Vec<String> {
     let p = &s.params;
-    let mut lines = vec![format!("Seed: {}", s.seed)];
+    let mut lines = vec![format!("Seed: {}", s.seed), format!("Colors: {}", s.species)];
     lines.extend(params_lines(&s.sizes, p.wrap, p.neighborhood, p.rule));
     lines.push(format!("Reseed when a species dies: {}", if p.auto_reseed { "on" } else { "off" }));
     lines.push(format!("A frame every {} step{}", s.record_every, if s.record_every == 1 { "" } else { "s" }));
@@ -873,12 +878,12 @@ mod tests {
             app.step_once();
         }
         assert!(app.samples.is_empty());
-        assert_eq!(app.last_regions, [UNMEASURED; 3]);
+        assert_eq!(app.last_regions, [UNMEASURED; MAX_SPECIES]);
         // Only the population graph on: still no region measurement.
         app.show_counts_graph = true;
         app.step_once();
         assert_eq!(app.samples.len(), 1);
-        assert_eq!(app.samples[0].regions, [UNMEASURED; 3]);
+        assert_eq!(app.samples[0].regions, [UNMEASURED; MAX_SPECIES]);
         // With the region graph on, the sample carries real values.
         app.show_regions_graph = true;
         app.step_once();
@@ -903,6 +908,48 @@ mod tests {
         // The measurement is taken on steps 1 and 4; in between the last value is held.
         assert!(measured_at[0] && measured_at[3]);
         assert!(!measured_at[1] && !measured_at[2]);
+    }
+
+    #[test]
+    fn more_colors_start_a_new_world_and_a_recording_plays_back_with_them() {
+        for species in [5usize, 11] {
+            let mut app = small_app();
+            app.set_species(species);
+            assert_eq!(app.world.species(), species);
+            assert!(app.world.counts()[..species].iter().all(|&c| c > 0));
+            app.record_every = 1;
+            let mut truth = vec![cells(&mut app)];
+            app.start_recording();
+            for _ in 0..5 {
+                app.step_once();
+                truth.push(cells(&mut app));
+            }
+            app.stop_recording();
+            let path = temp_file(&format!("species{species}"));
+            app.save_recording_to(&path).unwrap();
+
+            let mut viewer = App::new();
+            open_and_wait(&mut viewer, &path).unwrap();
+            std::fs::remove_file(&path).ok();
+            assert_eq!(viewer.species, species);
+            assert_eq!(viewer.world.species(), species);
+            for t in [5, 0, 3] {
+                viewer.show_frame(t).unwrap();
+                assert_eq!(cells(&mut viewer), truth[t], "species {species} frame {t}");
+            }
+        }
+    }
+
+    #[test]
+    fn changing_the_colors_shrinks_a_layout_that_is_too_big_and_ignores_bad_counts() {
+        let mut app = App::new();
+        app.layout.set_shape(&[60, 60, 60, 60]);
+        app.set_species(11);
+        assert!(padded_cells(app.layout.sizes()) <= max_padded_cells(11));
+        app.set_species(4);
+        assert_eq!(app.species, 11);
+        app.set_species(3);
+        assert_eq!(app.world.species(), 3);
     }
 
     #[test]
@@ -1248,7 +1295,9 @@ mod tests {
     /// A made-up measurement that cannot match what the replay finds.
     fn log_sample(log: &crate::replay::ReplayLog) -> Sample {
         let cells: u32 = log.setup().sizes.iter().product::<usize>() as u32;
-        Sample::new(0, [cells, 0, 0])
+        let mut counts = [0; MAX_SPECIES];
+        counts[0] = cells;
+        Sample::new(0, counts)
     }
 
     #[test]
@@ -1345,7 +1394,7 @@ mod tests {
         app.history_on = true;
         let before = cells(&mut app);
         app.fill(FillScope::World, 2);
-        assert_eq!(app.world.counts(), [0, 0, 6 * 5 * 4 * 3]);
+        assert_eq!(app.world.counts()[..3], [0, 0, 6 * 5 * 4 * 3]);
         app.go_back();
         assert_eq!(cells(&mut app), before);
         assert_eq!(app.world.counts().iter().sum::<u32>(), 360);
@@ -1357,15 +1406,15 @@ mod tests {
         app.build_view();
         let axes = app.layout.view_axes();
         app.fill(FillScope::World, 0);
-        assert_eq!(app.world.counts(), [360, 0, 0]);
+        assert_eq!(app.world.counts()[..3], [360, 0, 0]);
         app.fill(FillScope::Cube, 1);
         let cube = app.cube_size.iter().product::<usize>() as u32;
-        assert_eq!(app.world.counts(), [360 - cube, cube, 0]);
+        assert_eq!(app.world.counts()[..3], [360 - cube, cube, 0]);
         app.cut_axis = 2;
         app.cut_pos = 2;
         app.fill(FillScope::Layer, 2);
         let layer = (app.cube_size[0] * app.cube_size[1]) as u32;
-        assert_eq!(app.world.counts(), [360 - cube, cube - layer, layer]);
+        assert_eq!(app.world.counts()[..3], [360 - cube, cube - layer, layer]);
         let mut coords = vec![0; 4];
         coords[axes[2]] = 1;
         assert_eq!(app.world.get(&coords), 2);

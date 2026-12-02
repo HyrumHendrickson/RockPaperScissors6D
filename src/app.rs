@@ -11,8 +11,13 @@ use crate::clusters::UNMEASURED;
 use crate::frames::{History, Sample};
 use crate::layout::{Layout, Role};
 use crate::replay::{Op, Params, ReplayLog};
-use crate::sim::{Neighborhood, Rule, World, MAX_DIMS, MAX_SIZE, MIN_DIMS};
-use crate::view::{CutMode, Instance, SliceImage, ViewBuilder, ViewSpec, MAX_INSTANCES, SPECIES_COLORS};
+use crate::sim::{
+    eats, max_padded_cells, padded_cells, predator_count, Counts, Neighborhood, Rule, World, MAX_DIMS, MAX_SIZE,
+    MAX_SPECIES, MIN_DIMS, SPECIES_OPTIONS,
+};
+use crate::view::{
+    species_color, species_name, species_order, CutMode, Instance, SliceImage, ViewBuilder, ViewSpec, MAX_INSTANCES,
+};
 
 mod session;
 
@@ -22,7 +27,6 @@ use session::{FillScope, Loading, Playback, DEFAULT_HISTORY_MB, DEFAULT_RECORD_M
 /// Width of the control panel in points.
 pub const PANEL_WIDTH: f32 = 316.0;
 const HISTORY_LEN: usize = 240;
-const SPECIES_NAMES: [&str; 3] = ["Rock", "Paper", "Scissors"];
 
 /// Which update rule is selected.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -47,6 +51,8 @@ pub struct App {
     size_edit: [usize; MAX_DIMS],
     world: World,
     builder: ViewBuilder,
+    /// Number of species (colors) the world has.
+    species: usize,
     /// The seed the world was created or last randomized with.
     seed: u32,
     /// What the seed box shows.
@@ -63,7 +69,7 @@ pub struct App {
     playing: bool,
     step_clock_ms: f64,
 
-    show: [bool; 3],
+    show: [bool; MAX_SPECIES],
     cut_axis: usize,
     cut_mode: CutMode,
     cut_pos: usize,
@@ -81,7 +87,7 @@ pub struct App {
     /// Largest regions are measured once every this many steps.
     regions_every: u32,
     regions_wait: u32,
-    last_regions: [u32; 3],
+    last_regions: Counts,
     /// What the live graphs draw, newest last.
     samples: VecDeque<Sample>,
 
@@ -136,6 +142,7 @@ impl App {
             threshold: (world.neighbor_count() / 2).max(1) as u32,
             world,
             builder: ViewBuilder::new(),
+            species: 3,
             seed: first_seed,
             seed_text: first_seed.to_string(),
             seed_edited: false,
@@ -146,7 +153,7 @@ impl App {
             speed: 10.0,
             playing: true,
             step_clock_ms: 0.0,
-            show: [true; 3],
+            show: [true; MAX_SPECIES],
             cut_axis: 1,
             cut_mode: CutMode::CutAbove,
             cut_pos: usize::MAX,
@@ -159,7 +166,7 @@ impl App {
             show_regions_graph: false,
             regions_every: 1,
             regions_wait: 0,
-            last_regions: [UNMEASURED; 3],
+            last_regions: [UNMEASURED; MAX_SPECIES],
             samples: VecDeque::new(),
             recorder: None,
             finished: None,
@@ -327,9 +334,11 @@ impl App {
     /// Builds a fresh world after the layout or neighborhood changed.
     fn rebuild_world(&mut self) {
         self.stop_recording();
+        self.fit_layout_to_species();
         let new_seed = seed();
         self.set_seed(new_seed);
-        self.world = World::new(self.layout.sizes(), self.neighborhood, new_seed).expect("layouts are always valid");
+        self.world = World::with_species(self.layout.sizes(), self.neighborhood, new_seed, self.species)
+            .expect("layouts are always valid");
         self.world.set_wrap(self.wrap);
         self.size_edit = [1; MAX_DIMS];
         self.size_edit[..self.layout.dims()].copy_from_slice(self.layout.sizes());
@@ -340,6 +349,28 @@ impl App {
         self.cut_pos = usize::MAX;
         self.sweep = Sweep::Off;
         self.dirty = true;
+    }
+
+    /// More species leave room for fewer cells. Makes the largest axes shorter until the layout fits.
+    /// Switches to a different number of colors. The rules change completely, so the world starts
+    /// over, with a layout shrunk to what that many colors can hold.
+    pub fn set_species(&mut self, species: usize) {
+        if !SPECIES_OPTIONS.contains(&species) || species == self.species {
+            return;
+        }
+        self.species = species;
+        self.rebuild_world();
+    }
+
+    fn fit_layout_to_species(&mut self) {
+        let cap = max_padded_cells(self.species);
+        while padded_cells(self.layout.sizes()) > cap {
+            let (d, &size) =
+                self.layout.sizes().iter().enumerate().max_by_key(|&(_, &s)| s).expect("a layout has axes");
+            self.layout.set_size(d, (size * 9 / 10).min(size - 1).max(1));
+        }
+        self.size_edit = [1; MAX_DIMS];
+        self.size_edit[..self.layout.dims()].copy_from_slice(self.layout.sizes());
     }
 
     /// Advances the simulation and the sweep by `elapsed_ms` of wall time.
@@ -487,8 +518,9 @@ impl App {
 
     fn species_ui(&mut self, ui: &mut egui::Ui) {
         let counts = self.world.counts();
-        for s in 0..3 {
-            let c = SPECIES_COLORS[s];
+        let n = self.species;
+        for s in species_order(n) {
+            let c = species_color(n, s);
             let color = Color32::from_rgb((c[0] * 255.0) as u8, (c[1] * 255.0) as u8, (c[2] * 255.0) as u8);
             ui.horizontal(|ui| {
                 if ui.checkbox(&mut self.show[s], "").changed() {
@@ -496,7 +528,7 @@ impl App {
                 }
                 let (rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
                 ui.painter().rect_filled(rect, 2.0, color);
-                ui.label(SPECIES_NAMES[s]);
+                ui.label(species_name(n, s));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.strong(counts[s].to_string());
                 });
@@ -531,29 +563,28 @@ impl App {
         }
         let (samples, at) = self.graph_data();
         let total = self.world.cell_count() as f32;
+        let n = self.species;
         if self.show_counts_graph {
             ui.label(egui::RichText::new("Cells of each species").small().weak());
-            draw_chart(ui, &samples, at, false, |s, i| Some(s.counts[i]).map(|c| c as f32 / total * 1.5));
+            // An even split is 1 / n of the cells for each species; the scale leaves room above that.
+            let scale = n as f32 / 2.0;
+            draw_chart(ui, &samples, at, false, n, |s, i| Some(s.counts[i]).map(|c| c as f32 / total * scale));
         }
         if self.show_regions_graph {
             ui.label(
                 egui::RichText::new("Largest connected region of each species, as a share of all cells").small().weak(),
             );
             // The full height is 0% to 100% of the world, whatever the data does.
-            draw_chart(ui, &samples, at, true, |s, i| {
+            draw_chart(ui, &samples, at, true, n, |s, i| {
                 (s.regions[i] != UNMEASURED).then(|| s.regions[i] as f32 / total)
             });
             match samples.iter().rev().find(|s| s.regions[0] != UNMEASURED) {
                 Some(s) => {
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "Rock {}   Paper {}   Scissors {}",
-                            group_digits(s.regions[0] as usize),
-                            group_digits(s.regions[1] as usize),
-                            group_digits(s.regions[2] as usize)
-                        ))
-                        .small(),
-                    );
+                    let text: Vec<String> = species_order(n)
+                        .into_iter()
+                        .map(|i| format!("{} {}", species_name(n, i), group_digits(s.regions[i] as usize)))
+                        .collect();
+                    ui.label(egui::RichText::new(text.join("   ")).small());
                 }
                 None if self.viewing() => {
                     ui.label(egui::RichText::new("Not recorded in this file.").small().weak());
@@ -592,7 +623,18 @@ impl App {
     fn rule_ui(&mut self, ui: &mut egui::Ui) {
         Self::section(ui, "Rule");
         let locked = self.viewing();
+        let mut chosen = self.species;
         egui::Grid::new("rule").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
+            ui.label("Colors");
+            ui.add_enabled_ui(!locked, |ui| {
+                egui::ComboBox::from_id_salt("species").selected_text(species_label(chosen)).show_ui(ui, |ui| {
+                    for n in SPECIES_OPTIONS {
+                        ui.selectable_value(&mut chosen, n, species_label(n));
+                    }
+                });
+            });
+            ui.end_row();
+
             ui.label("Type");
             ui.add_enabled_ui(!locked, |ui| {
                 egui::ComboBox::from_id_salt("rule_kind")
@@ -649,6 +691,34 @@ impl App {
             ui.add(egui::Slider::new(&mut self.speed, 1.0..=60.0).suffix(" /s").integer());
             ui.end_row();
         });
+        if chosen != self.species {
+            self.set_species(chosen);
+        }
+        let n = self.species;
+        if n > 3 {
+            let k = predator_count(n);
+            let list = |letter: usize| -> String {
+                let eaten: Vec<&str> = (0..n)
+                    .filter(|&q| eats(n, n - 1 - letter, n - 1 - q))
+                    .map(|q| species_name(n, n - 1 - q))
+                    .collect();
+                format!("{} eats {}", species_name(n, n - 1 - letter), eaten.join(" and "))
+            };
+            let mut text = format!(
+                "Each color eats the next {k} letters around the cycle: {}, {}, ... {}. A cell is replaced by \
+                 a color that eats it, ",
+                list(0),
+                list(1),
+                list(n - 1)
+            );
+            text.push_str(match self.rule_kind {
+                RuleKind::RandomNeighbor => "the one its random neighbor has. Changing the colors starts a new world.",
+                RuleKind::Threshold => {
+                    "the one most of its neighbors have. The threshold counts all neighbors that eat it."
+                }
+            });
+            ui.label(egui::RichText::new(text).small().weak());
+        }
     }
 
     fn dimensions_ui(&mut self, ui: &mut egui::Ui) {
@@ -839,7 +909,7 @@ impl App {
     }
 }
 
-/// Draws one line per species. `value` gives a point's height as a fraction of the chart, or
+/// Draws one line for each of the `species` species. `value` gives a point's height as a fraction of the chart, or
 /// `None` where nothing was measured, which leaves a gap. `at` marks a position from 0 to 1.
 /// With `percent_axis`, 0 is the bottom of the chart and 1 the top, and both are labeled 0% and 100%.
 fn draw_chart(
@@ -847,6 +917,7 @@ fn draw_chart(
     samples: &[Sample],
     at: Option<f32>,
     percent_axis: bool,
+    species: usize,
     value: impl Fn(&Sample, usize) -> Option<f32>,
 ) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 64.0), egui::Sense::hover());
@@ -869,7 +940,8 @@ fn draw_chart(
             painter.text(egui::pos2(rect.left() + 4.0, y), anchor, text, font.clone(), label);
         }
     }
-    for (s, c) in SPECIES_COLORS.iter().enumerate() {
+    for s in 0..species {
+        let c = species_color(species, s);
         let color = Color32::from_rgb((c[0] * 255.0) as u8, (c[1] * 255.0) as u8, (c[2] * 255.0) as u8);
         let mut segment: Vec<egui::Pos2> = Vec::new();
         let flush = |segment: &mut Vec<egui::Pos2>| {
@@ -896,6 +968,14 @@ fn draw_chart(
             [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
             Stroke::new(1.0_f32, Color32::from_rgb(91, 123, 255)),
         );
+    }
+}
+
+fn species_label(n: usize) -> String {
+    if n == 3 {
+        "3 (rock, paper, scissors)".to_string()
+    } else {
+        format!("{n} (A to {})", species_name(n, 0))
     }
 }
 

@@ -7,18 +7,22 @@
 //! The measurement is a flood fill per species and takes time proportional to the number of
 //! cells, so the viewer only runs it while the graph that needs it is switched on.
 
+use rayon::prelude::*;
+
+use crate::sim::{Counts, MAX_SPECIES};
+
 /// Value in a measurement series that stands for "not measured".
 pub const UNMEASURED: u32 = u32::MAX;
 
-/// Size of the largest region of each species. `compact` holds one species (0 to 2) per byte,
-/// axis 0 varying fastest, with no border; `sizes` is the length of every axis.
-pub fn largest_regions(compact: &[u8], sizes: &[usize], wrap: bool) -> [u32; 3] {
+/// Size of the largest region of each of the `species` species (entries after them are 0).
+/// `compact` holds one species per byte, axis 0 varying fastest, with no border; `sizes` is the
+/// length of every axis.
+pub fn largest_regions(compact: &[u8], sizes: &[usize], wrap: bool, species: usize) -> Counts {
     assert_eq!(compact.len(), sizes.iter().product::<usize>(), "the array must match the sizes");
-    let (a, (b, c)) = rayon::join(
-        || largest_of(compact, sizes, wrap, 0),
-        || rayon::join(|| largest_of(compact, sizes, wrap, 1), || largest_of(compact, sizes, wrap, 2)),
-    );
-    [a, b, c]
+    let found: Vec<u32> = (0..species).into_par_iter().map(|s| largest_of(compact, sizes, wrap, s as u8)).collect();
+    let mut out = [0; MAX_SPECIES];
+    out[..species].copy_from_slice(&found);
+    out
 }
 
 /// Flood fill over the cells of one species. `seen` is a bit per cell.
@@ -161,21 +165,35 @@ mod tests {
         ] {
             for wrap in [false, true] {
                 let w = random_world(&sizes, seed);
-                assert_eq!(largest_regions(&w, &sizes, wrap), reference(&w, &sizes, wrap), "{sizes:?} wrap {wrap}");
+                assert_eq!(
+                    largest_regions(&w, &sizes, wrap, 3)[..3],
+                    reference(&w, &sizes, wrap),
+                    "{sizes:?} wrap {wrap}"
+                );
             }
         }
     }
 
     #[test]
     fn a_uniform_world_is_one_region() {
-        assert_eq!(largest_regions(&[1; 24], &[4, 3, 2], false), [0, 24, 0]);
+        assert_eq!(largest_regions(&[1; 24], &[4, 3, 2], false, 3)[..3], [0, 24, 0]);
     }
 
     #[test]
     fn wrapping_joins_regions_across_the_edge() {
         // A row of length 5 with the ends the same species and a different species between.
         let w = [0, 1, 1, 1, 0];
-        assert_eq!(largest_regions(&w, &[5], false), [1, 3, 0]);
-        assert_eq!(largest_regions(&w, &[5], true), [2, 3, 0]);
+        assert_eq!(largest_regions(&w, &[5], false, 3)[..3], [1, 3, 0]);
+        assert_eq!(largest_regions(&w, &[5], true, 3)[..3], [2, 3, 0]);
+    }
+
+    #[test]
+    fn more_species_are_measured_too() {
+        let w = [4, 4, 0, 3, 3, 3, 3, 3, 1, 4];
+        let r = largest_regions(&w, &[10], false, 5);
+        assert_eq!(r[..5], [1, 1, 0, 5, 2]);
+        assert!(r[5..].iter().all(|&v| v == 0));
+        // Wrapping joins the two ends of the line.
+        assert_eq!(largest_regions(&w, &[10], true, 5)[4], 3);
     }
 }
