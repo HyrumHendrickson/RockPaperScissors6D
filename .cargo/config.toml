@@ -1,0 +1,6 @@
+# Build for the machine that compiles the program, which lets the compiler use its widest vector
+# instructions (AVX2 or AVX-512 on x86, NEON on Apple Silicon). The result may not run on an older
+# CPU. To build a portable binary, override this with RUSTFLAGS, for example
+# RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release
+[build]
+rustflags = ["-C", "target-cpu=native"]

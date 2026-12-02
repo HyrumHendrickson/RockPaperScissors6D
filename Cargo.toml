@@ -19,6 +19,7 @@ path = "src/main.rs"
 
 [dependencies]
 three-d = { version = "0.19", features = ["egui-gui"] }
+rayon = "1.10"
 
 [profile.release]
 opt-level = 3

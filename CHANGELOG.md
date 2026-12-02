@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- New stepping engine: the random-neighbor rule is computed as a per-cell probability from the neighbor count, which is the same process, so both rules share the separable box-sum path on the all-adjacent neighborhood. 6D worlds of 16^6 cells step about 8 times faster with the threshold rule and 3.6 times faster with the random rule on 2 cores.
+- Box sums run on compact one-byte arrays, fused over the low axes in cache-sized blocks, with no border synchronization.
+- Parallelism uses rayon; results are still independent of the thread count.
+- The vectorized random generator uses 16 lanes with a multiplicative output scramble.
+- Builds use `target-cpu=native` through `.cargo/config.toml`; release binaries are built for a portable baseline.
+- Larger worlds: up to 128 million padded cells.
+
 - Larger worlds: axis size up to 512, up to 64 million padded cells.
 - Option to turn wrap-around off, giving the world hard walls.
 - Step results are written in place, without per-chunk copies, and index tables use half the memory.

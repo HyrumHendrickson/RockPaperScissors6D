@@ -20,8 +20,11 @@ All four of fmt, clippy, test and a release build must pass before a change is c
 
 ## Architecture
 
-- `src/sim.rs`: `World` stores cells with a one-cell mirrored border per axis (`sync_borders`), so neighbors are index offsets. `step` is chunked (16,384 cells) with a per-chunk xorshift32 generator, so output depends only on the seed, never on thread count. Threshold rule has a vectorized row path.
-- Threshold rule with the all-adjacent neighborhood runs through `World::step_box` (separable box sums over slabs); the `box_sum_path_matches_the_neighbor_by_neighbor_count` test checks it against a per-neighbor reference, including wrap off.
+- `src/sim.rs`: `World` owns the padded cell storage (a one-cell border per axis, refreshed by `sync_borders` only for the neighbor-by-neighbor path), the public API and the rayon pool selection. `src/sim/kernel.rs` holds the inner loops.
+- Every rule is reduced to the count `k` of predator neighbors. Threshold: convert when `k >= limit`. Random neighbor: convert when `u < k / N * win`, which has the same distribution as picking a random neighbor, because cells are independent. Do not reintroduce per-cell random neighbor gathers.
+- `kernel::box_step` handles the all-adjacent neighborhood with separable box sums on compact (unpadded) one-byte arrays: stage 1 fuses axes 0 to d-3 per cache-sized block, stage 2 sums axis d-2, stage 3 sums the last axis and applies the rule. With wrap-around only two species channels are summed because the three counts add up to `3^d`; with walls three channels are summed. It never reads borders.
+- `kernel::rows_step` handles `Faces` and `FacesAndEdges` neighbor by neighbor over padded rows.
+- Work is split into fixed-size tasks (`TASK_CELLS`), each seeded with `task_seed(base, task)`, so output depends only on the seed, never on the thread count. Hot loops are written as branch-free iterator zips over slices so they vectorize; avoid `if` chains and short per-row slices in them, which measured several times slower.
 - `src/view.rs`: `ViewBuilder` turns a `World` and `ViewSpec` into cube instances (with exposed-face culling) and a 2D slice image.
 - `src/layout.rs`: `Layout` owns dimension count, sizes and axis roles; enforces `MAX_PADDED_CELLS`.
 - `src/app.rs`: `App` state, ticking (time-boxed to roughly 16 ms per frame) and the egui panel. No GL code here.
@@ -32,7 +35,7 @@ All four of fmt, clippy, test and a release build must pass before a change is c
 
 - Keep simulation and view code free of GL and UI types so it stays unit-testable.
 - Any change to stepping must preserve determinism across thread counts; the `result_does_not_depend_on_thread_count` test guards this.
-- Threshold-rule changes must still match the naive reference test in `sim.rs`.
+- Rule changes must still match the reference tests in `sim.rs`, including the statistical test of the random rule and the lane generator correlation test in `kernel.rs`.
 - Add or update tests next to the code they cover. Avoid new dependencies; justify any that are added.
 - Commit `Cargo.lock`; CI builds with `--locked`.
 
