@@ -24,13 +24,13 @@ use std::time::{Duration, Instant};
 use crate::clusters::UNMEASURED;
 use crate::frames::{FrameError, Header, Recording, Sample};
 use crate::sim::{
-    max_padded_cells, packed_len, padded_cells, Counts, Neighborhood, Rule, World, MAX_DIMS, MAX_SIZE, MAX_SPECIES,
-    MIN_DIMS, SPECIES_OPTIONS,
+    max_padded_cells, max_reach, packed_len, padded_cells, Counts, Neighborhood, Rule, World, MAX_DIMS, MAX_SIZE,
+    MAX_SPECIES, MIN_DIMS, SPECIES_OPTIONS,
 };
 
 /// The first eight bytes of a file made by this module.
 pub const MAGIC: &[u8; 8] = b"RPS6DRPL";
-const VERSION: u32 = 4;
+const VERSION: u32 = 5;
 const FIXED_BYTES: u64 = 8 + 4 + 8;
 /// Largest payload accepted, before compression.
 const MAX_PAYLOAD: u64 = 1 << 30;
@@ -53,6 +53,8 @@ pub struct Params {
     pub block: usize,
     /// Whether several predators of a cell count together (only matters above three species).
     pub team: bool,
+    /// How many species each species eats, `1..=max_reach(species)`.
+    pub reach: usize,
 }
 
 /// What the cells were when the run began.
@@ -180,6 +182,8 @@ pub enum Op {
     Block(usize),
     /// Predators were set to team up or not.
     Team(bool),
+    /// The number of species each species eats was changed.
+    Reach(usize),
 }
 
 impl Op {
@@ -255,7 +259,13 @@ impl ReplayLog {
             .filter(|op| {
                 matches!(
                     op,
-                    Op::Rule(_) | Op::Neighborhood(_) | Op::Wrap(_) | Op::AutoReseed(_) | Op::Block(_) | Op::Team(_)
+                    Op::Rule(_)
+                        | Op::Neighborhood(_)
+                        | Op::Wrap(_)
+                        | Op::AutoReseed(_)
+                        | Op::Block(_)
+                        | Op::Team(_)
+                        | Op::Reach(_)
                 )
             })
             .count()
@@ -318,6 +328,9 @@ impl ReplayLog {
         }
         if now.auto_reseed != was.auto_reseed {
             changes.push(Op::AutoReseed(now.auto_reseed));
+        }
+        if now.reach != was.reach {
+            changes.push(Op::Reach(now.reach));
         }
         if now.team != was.team {
             changes.push(Op::Team(now.team));
@@ -382,6 +395,7 @@ impl ReplayLog {
         o.push(s.params.auto_reseed as u8);
         put(&mut o, s.params.block as u64);
         o.push(s.params.team as u8);
+        put(&mut o, s.params.reach as u64);
         put(&mut o, s.record_every as u64);
         put(&mut o, s.regions_every as u64);
         put(&mut o, self.len() as u64);
@@ -433,6 +447,10 @@ impl ReplayLog {
                 Op::AutoReseed(a) => {
                     ops.push(7);
                     ops.push(*a as u8);
+                }
+                Op::Reach(r) => {
+                    ops.push(10);
+                    put(&mut ops, *r as u64);
                 }
                 Op::Team(t) => {
                     ops.push(9);
@@ -541,6 +559,11 @@ impl ReplayLog {
         }
         let block = block as usize;
         let team = if version >= 4 { c.flag()? } else { true };
+        let reach = if version >= 5 { c.varint()? } else { max_reach(species) as u64 };
+        if !(1..=max_reach(species) as u64).contains(&reach) {
+            return Err(FrameError::Corrupt("the number of species eaten is out of range"));
+        }
+        let reach = reach as usize;
         let record_every = c.u32()?;
         let regions_every = c.u32()?;
         let frames = c.varint()?;
@@ -564,7 +587,7 @@ impl ReplayLog {
             seed,
             generation,
             rng,
-            params: Params { wrap, neighborhood, rule, auto_reseed, block, team },
+            params: Params { wrap, neighborhood, rule, auto_reseed, block, team, reach },
             record_every,
             regions_every,
             start,
@@ -604,6 +627,13 @@ impl ReplayLog {
                 6 => Op::Wrap(o.flag()?),
                 7 => Op::AutoReseed(o.flag()?),
                 9 => Op::Team(o.flag()?),
+                10 => {
+                    let r = o.varint()?;
+                    if !(1..=max_reach(setup.species) as u64).contains(&r) {
+                        return Err(FrameError::Corrupt("the number of species eaten is out of range"));
+                    }
+                    Op::Reach(r as usize)
+                }
                 8 => {
                     let b = o.varint()?;
                     if !(1..=MAX_SIZE as u64).contains(&b) {
@@ -787,6 +817,7 @@ impl Replayer {
         world.set_wrap(s.params.wrap);
         world.set_block(s.params.block);
         world.set_team(s.params.team);
+        world.set_reach(s.params.reach);
         match &s.start {
             Start::Seeded => {
                 if s.generation != 0 {
@@ -863,6 +894,10 @@ impl Replayer {
                         world.set_wrap(*w);
                     }
                     Op::AutoReseed(a) => params.auto_reseed = *a,
+                    Op::Reach(r) => {
+                        params.reach = *r;
+                        world.set_reach(*r);
+                    }
                     Op::Team(t) => {
                         params.team = *t;
                         world.set_team(*t);
@@ -895,7 +930,7 @@ mod tests {
     }
 
     fn params(rule: Rule) -> Params {
-        Params { wrap: true, neighborhood: Neighborhood::All, rule, auto_reseed: true, block: 1, team: true }
+        Params { wrap: true, neighborhood: Neighborhood::All, rule, auto_reseed: true, block: 1, team: true, reach: 1 }
     }
 
     /// A live world and its log, driven the way the viewer drives them.
@@ -916,6 +951,8 @@ mod tests {
             let mut world = World::with_blocks(sizes, params.neighborhood, seed, species, params.block).unwrap();
             world.set_wrap(params.wrap);
             world.set_block(params.block);
+            world.set_team(params.team);
+            world.set_reach(params.reach);
             for _ in 0..warm_up {
                 world.step(params.rule);
             }
@@ -938,6 +975,7 @@ mod tests {
             self.world.set_wrap(self.params.wrap);
             self.world.set_block(self.params.block);
             self.world.set_team(self.params.team);
+            self.world.set_reach(self.params.reach);
             if self.world.step(self.params.rule) && self.params.auto_reseed {
                 self.world.randomize();
                 self.reseeds += 1;
@@ -999,7 +1037,7 @@ mod tests {
 
     #[test]
     fn more_colors_replay_through_edits_and_a_file() {
-        for species in [5usize, 7, 11] {
+        for species in [4usize, 5, 8, 11] {
             for warm_up in [0, 3] {
                 let mut live = Live::with_species(
                     &[6, 5, 4, 3],
@@ -1019,6 +1057,8 @@ mod tests {
                         }),
                         14 => live.edit(Op::Randomize(31)),
                         18 => live.params.team = false,
+                        20 => live.params.reach = max_reach(species).min(2),
+                        27 => live.params.reach = 1,
                         24 => live.params.team = true,
                         _ => {}
                     }

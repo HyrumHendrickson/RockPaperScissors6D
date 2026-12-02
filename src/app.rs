@@ -12,7 +12,7 @@ use crate::frames::{History, Sample};
 use crate::layout::{Layout, Role};
 use crate::replay::{Op, Params, ReplayLog};
 use crate::sim::{
-    eats, max_padded_cells, padded_cells, predator_count, Counts, Neighborhood, Rule, World, MAX_DIMS, MAX_SIZE,
+    eats, max_padded_cells, max_reach, padded_cells, Counts, Neighborhood, Rule, World, MAX_DIMS, MAX_SIZE,
     MAX_SPECIES, MIN_DIMS, SPECIES_OPTIONS,
 };
 use crate::view::{
@@ -83,6 +83,8 @@ pub struct App {
     pub block: usize,
     /// Whether several predators of a cell count together (more than three colors only).
     pub team: bool,
+    /// How many colors each color eats (the next ones around the cycle).
+    pub reach: usize,
     /// Rotate the camera slowly when it is not being dragged.
     pub auto_rotate: bool,
 
@@ -167,6 +169,7 @@ impl App {
             auto_reseed: true,
             block: 1,
             team: true,
+            reach: 1,
             auto_rotate: true,
             show_counts_graph: true,
             show_regions_graph: false,
@@ -271,6 +274,7 @@ impl App {
         }
         self.world.set_block(self.block);
         self.world.set_team(self.team);
+        self.world.set_reach(self.reach);
         let generation = self.world.generation();
         let before = self.history_on.then(|| {
             let mut b = Vec::new();
@@ -309,6 +313,7 @@ impl App {
             auto_reseed: self.auto_reseed,
             block: self.block,
             team: self.team,
+            reach: self.reach,
         }
     }
 
@@ -352,6 +357,7 @@ impl App {
             .expect("layouts are always valid");
         self.world.set_block(self.block);
         self.world.set_team(self.team);
+        self.world.set_reach(self.reach);
         self.world.set_wrap(self.wrap);
         self.size_edit = [1; MAX_DIMS];
         self.size_edit[..self.layout.dims()].copy_from_slice(self.layout.sizes());
@@ -364,7 +370,6 @@ impl App {
         self.dirty = true;
     }
 
-    /// More species leave room for fewer cells. Makes the largest axes shorter until the layout fits.
     /// Switches to a different number of colors. The rules change completely, so the world starts
     /// over, with a layout shrunk to what that many colors can hold.
     pub fn set_species(&mut self, species: usize) {
@@ -372,9 +377,11 @@ impl App {
             return;
         }
         self.species = species;
+        self.reach = max_reach(species);
         self.rebuild_world();
     }
 
+    /// More species leave room for fewer cells. Makes the largest axes shorter until the layout fits.
     fn fit_layout_to_species(&mut self) {
         let cap = max_padded_cells(self.species);
         while padded_cells(self.layout.sizes()) > cap {
@@ -727,20 +734,26 @@ impl App {
         }
         let n = self.species;
         if n > 3 {
-            let k = predator_count(n);
+            let k = self.reach;
             let list = |letter: usize| -> String {
                 let eaten: Vec<&str> = (0..n)
-                    .filter(|&q| eats(n, n - 1 - letter, n - 1 - q))
+                    .filter(|&q| eats(n, k, n - 1 - letter, n - 1 - q))
                     .map(|q| species_name(n, n - 1 - q))
                     .collect();
                 format!("{} eats {}", species_name(n, n - 1 - letter), eaten.join(" and "))
             };
+            let next = if k == 1 { "letter".to_string() } else { format!("{k} letters") };
             let mut text = format!(
-                "Each color eats the next {k} letters around the cycle: {}, {}, ... {}. A cell is replaced by \
+                "Each color eats the next {next} around the cycle: {}, {}, ... {}.{} A cell is replaced by \
                  a color that eats it, ",
                 list(0),
                 list(1),
-                list(n - 1)
+                list(n - 1),
+                if 2 * k + 1 < n {
+                    " Colors that neither eat nor are eaten by each other ignore each other."
+                } else {
+                    ""
+                }
             );
             text.push_str(match self.rule_kind {
                 RuleKind::RandomNeighbor => "the one its random neighbor has. Changing the colors starts a new world.",
@@ -749,6 +762,17 @@ impl App {
                 }
             });
             ui.label(egui::RichText::new(text).small().weak());
+            let most = max_reach(n);
+            if most > 1 {
+                let viewing = self.viewing();
+                ui.horizontal(|ui| {
+                    ui.label("Each color eats the next");
+                    let slider = egui::Slider::new(&mut self.reach, 1..=most).integer();
+                    if ui.add_enabled(!viewing, slider).changed() {
+                        self.world.set_reach(self.reach);
+                    }
+                });
+            }
             let team = ui.add_enabled(!self.viewing(), egui::Checkbox::new(&mut self.team, "Predators team up"));
             if team.changed() {
                 self.world.set_team(self.team);

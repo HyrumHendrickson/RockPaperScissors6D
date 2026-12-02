@@ -16,7 +16,6 @@
 //! because the counts add up to `3^d`). The other neighborhoods count neighbor by neighbor.
 
 use super::*;
-use crate::sim::predator_count;
 
 /// Species `c` moved `j` places along the cycle of `n` species. `j` must be below `n`.
 #[inline(always)]
@@ -103,10 +102,11 @@ pub(in crate::sim) fn rows_step_many(
     rule: Rule,
     base_seed: u32,
     species: usize,
+    reach: usize,
     team: bool,
 ) -> Counts {
     let decision = Decision::<u8>::new(rule, deltas.len());
-    let k = predator_count(species);
+    let k = reach;
     let ranges = even_ranges(row_starts.len(), (TASK_CELLS / n0).max(1));
     split_rows(next, row_starts, n0, &ranges)
         .into_par_iter()
@@ -149,6 +149,7 @@ pub(in crate::sim) fn box_step_many<T: Counter>(
     next: &mut [u8],
     scratch: &mut Vec<u8>,
     base_seed: u32,
+    reach: usize,
     team: bool,
 ) -> Counts {
     let BoxWorld { sizes, wrap, rule, cells, row_starts } = *w;
@@ -219,7 +220,7 @@ pub(in crate::sim) fn box_step_many<T: Counter>(
     let h: &[u8] = h;
     let decision = Decision::<T>::new(rule, 3usize.pow(d as u32) - 1);
     let v = T::from_u32(3u32.pow(d as u32)).expect("the counter type holds 3^d");
-    let k = predator_count(species);
+    let k = reach;
     let rows_per_layer = total / n_last / n0;
     let layer_size = rows_per_layer * n0;
     let rows_per_task = (TASK_CELLS / n0).max(1);

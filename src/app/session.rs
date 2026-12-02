@@ -178,6 +178,7 @@ impl App {
         let regions_every = if self.show_regions_graph { self.regions_every } else { 0 };
         self.world.set_block(self.block);
         self.world.set_team(self.team);
+        self.world.set_reach(self.reach);
         let params = self.params();
         let setup = Setup::capture(&mut self.world, self.seed, params, self.record_every, regions_every, created);
         self.recorder = Some(ReplayLog::new(setup, &sample));
@@ -283,6 +284,7 @@ impl App {
         self.stop_recording();
         self.world = world;
         self.species = header.species;
+        self.reach = max_reach(header.species);
         self.size_edit = [1; MAX_DIMS];
         self.size_edit[..header.sizes.len()].copy_from_slice(&header.sizes);
         self.apply_header(&header);
@@ -354,6 +356,9 @@ impl App {
             return;
         }
         self.set_seed(setup.seed);
+        self.block = setup.params.block;
+        self.team = setup.params.team;
+        self.reach = setup.params.reach;
         if let Some(p) = &mut self.playback {
             p.seed = Some(setup.seed);
             p.info = setup_lines(&setup, changes);
@@ -820,6 +825,7 @@ fn setup_lines(s: &Setup, changes: usize) -> Vec<String> {
     lines.extend(params_lines(&s.sizes, p.wrap, p.neighborhood, p.rule));
     lines.push(format!("Reseed when a species dies: {}", if p.auto_reseed { "on" } else { "off" }));
     if s.species > 3 {
+        lines.push(format!("Each color eats the next {}", p.reach));
         lines.push(format!("Predators team up: {}", if p.team { "yes" } else { "no" }));
     }
     lines.push(format!("Random squares: {} cell{} per side", p.block, if p.block == 1 { "" } else { "s" }));
@@ -955,10 +961,45 @@ mod tests {
         app.layout.set_shape(&[60, 60, 60, 60]);
         app.set_species(11);
         assert!(padded_cells(app.layout.sizes()) <= max_padded_cells(11));
-        app.set_species(4);
+        app.set_species(12);
         assert_eq!(app.species, 11);
         app.set_species(3);
         assert_eq!(app.world.species(), 3);
+    }
+
+    #[test]
+    fn the_number_of_colors_eaten_resets_with_the_colors_and_replays_when_changed() {
+        let mut app = small_app();
+        app.set_species(8);
+        assert_eq!(app.reach, 3);
+        app.record_every = 1;
+        let mut truth = vec![cells(&mut app)];
+        app.start_recording();
+        for i in 0..8 {
+            if i == 2 {
+                app.reach = 1;
+            }
+            if i == 5 {
+                app.reach = 2;
+            }
+            app.step_once();
+            truth.push(cells(&mut app));
+        }
+        app.stop_recording();
+        assert_eq!(app.world.reach(), 2);
+        let path = temp_file("reach");
+        app.save_recording_to(&path).unwrap();
+        let mut viewer = App::new();
+        open_and_wait(&mut viewer, &path).unwrap();
+        std::fs::remove_file(&path).ok();
+        for (t, want) in truth.iter().enumerate() {
+            viewer.show_frame(t).unwrap();
+            assert_eq!(cells(&mut viewer), *want, "frame {t}");
+        }
+        app.set_species(5);
+        assert_eq!(app.reach, 2);
+        app.set_species(4);
+        assert_eq!(app.reach, 1);
     }
 
     #[test]
@@ -1346,6 +1387,7 @@ mod tests {
             auto_reseed: true,
             block: 1,
             team: true,
+            reach: 1,
         });
         log.push_step();
         let s = log_sample(&log);

@@ -4,9 +4,10 @@
 //! around. With three species each cell is rock (0), paper (1) or scissors (2); paper covers rock,
 //! scissors cut paper and rock crushes scissors, so the predator of species `s` is `(s + 1) % 3`.
 //!
-//! A world can also have 5, 7, 9 or 11 species. Species `s` is then beaten by each of the next
-//! `(n - 1) / 2` species, `s + 1` up to `s + (n - 1) / 2`, counting around the cycle, and beats
-//! the same number of species before it. Three species is the special case with one predator.
+//! A world can have 3 to 11 species. Species `s` is beaten by each of the next `reach` species,
+//! `s + 1` up to `s + reach`, counting around the cycle, and beats the same number of species before
+//! it; the others ignore it. The reach is at most `(n - 1) / 2`, since more would make two species
+//! beat each other. Three species is the special case with one predator.
 //!
 //! # Storage
 //!
@@ -30,22 +31,25 @@ pub const MAX_PADDED_CELLS: usize = 128_000_000;
 /// Largest number of species a world can have.
 pub const MAX_SPECIES: usize = 11;
 /// The numbers of species a world can have.
-pub const SPECIES_OPTIONS: [usize; 5] = [3, 5, 7, 9, 11];
+pub const SPECIES_OPTIONS: [usize; 9] = [3, 4, 5, 6, 7, 8, 9, 10, 11];
 /// How many cells hold each species. Entries from the species count on are 0.
 pub type Counts = [u32; MAX_SPECIES];
 /// Border value used when wrap-around is off. It is not a species, so it never beats anything.
 const WALL: u8 = 255;
 
-/// How many species beat each species (and are beaten by it) in a world of `species` species.
-pub fn predator_count(species: usize) -> usize {
+/// The most species each species can eat in a world of `species` species, which is also the most
+/// that eat it. With more, two species would eat each other: 1 for 3 and 4 species, 2 for 5 and 6,
+/// 3 for 7 and 8, up to 5 for 11.
+pub fn max_reach(species: usize) -> usize {
     species.saturating_sub(1) / 2
 }
 
-/// True when species `a` eats species `b` in a world of `species` species: `b` is one of the
-/// `(species - 1) / 2` species before `a` in the cycle.
-pub fn eats(species: usize, a: usize, b: usize) -> bool {
+/// True when species `a` eats species `b` in a world of `species` species where every species eats
+/// the `reach` species before it in the cycle (`1..=max_reach(species)`). The other species ignore
+/// each other.
+pub fn eats(species: usize, reach: usize, a: usize, b: usize) -> bool {
     let gap = (a + species - b) % species;
-    (1..=predator_count(species)).contains(&gap)
+    (1..=reach).contains(&gap)
 }
 
 /// The largest padded cell count a world of `species` species may have. The all-adjacent step keeps
@@ -183,6 +187,8 @@ pub struct World {
     block: usize,
     /// Whether different predators of a cell count together (see [`World::set_team`]).
     team: bool,
+    /// How many species each species eats, see [`World::set_reach`].
+    reach: usize,
     counts: Counts,
     generation: u64,
     /// Worker threads to use. `None` uses every core.
@@ -324,6 +330,7 @@ impl World {
             species,
             block: 1,
             team: true,
+            reach: max_reach(species),
             counts: [0; MAX_SPECIES],
             generation: 0,
             pool: None,
@@ -375,6 +382,17 @@ impl World {
     /// Sets whether predators team up, see [`World::team`].
     pub fn set_team(&mut self, team: bool) {
         self.team = team;
+    }
+
+    /// How many species each species eats (and is eaten by), `1..=max_reach(species)`. Each species
+    /// eats the next `reach` species around the cycle and ignores the others.
+    pub fn reach(&self) -> usize {
+        self.reach
+    }
+
+    /// Sets how many species each species eats, limited to `1..=max_reach(species)`.
+    pub fn set_reach(&mut self, reach: usize) {
+        self.reach = reach.clamp(1, max_reach(self.species));
     }
 
     /// Number of dimensions.
@@ -665,6 +683,7 @@ impl World {
                     &mut self.next,
                     &mut self.scratch,
                     base_seed,
+                    self.reach,
                     self.team,
                 )
             } else {
@@ -674,6 +693,7 @@ impl World {
                     &mut self.next,
                     &mut self.scratch,
                     base_seed,
+                    self.reach,
                     self.team,
                 )
             }
@@ -681,7 +701,18 @@ impl World {
             self.sync_borders();
             let n0 = self.sizes[0];
             let (cells, rows, deltas) = (&self.cells, &self.row_starts, &self.deltas);
-            kernel::rows_step_many(cells, rows, deltas, n0, &mut self.next, rule, base_seed, self.species, self.team)
+            kernel::rows_step_many(
+                cells,
+                rows,
+                deltas,
+                n0,
+                &mut self.next,
+                rule,
+                base_seed,
+                self.species,
+                self.reach,
+                self.team,
+            )
         }
     }
 
@@ -1139,7 +1170,7 @@ mod tests {
                     }
                     if inside {
                         let other = state[idx] as usize;
-                        if eats(n, other, me) {
+                        if eats(n, world.reach(), other, me) {
                             per[other] += 1;
                         }
                     }
@@ -1149,7 +1180,7 @@ mod tests {
                     return me as u8;
                 }
                 let mut best = None;
-                for j in 1..=predator_count(n) {
+                for j in 1..=world.reach() {
                     let sp = (me + j) % n;
                     if best.is_none_or(|(_, b)| per[sp] > b) {
                         best = Some((sp, per[sp]));
@@ -1262,8 +1293,8 @@ mod tests {
     fn species_relations_match_the_specification() {
         // Three species: the original cycle, each species eats the next one in the cycle.
         for a in 0..3 {
-            assert!(eats(3, a, (a + 2) % 3));
-            assert!(!eats(3, a, (a + 1) % 3));
+            assert!(eats(3, 1, a, (a + 2) % 3));
+            assert!(!eats(3, 1, a, (a + 1) % 3));
         }
         // Five species a..e = 0..4 where `x -> y` means x eats y, as specified.
         let given = [(0, 1), (0, 2), (1, 2), (1, 3), (2, 3), (2, 4), (3, 4), (3, 0), (4, 0), (4, 1)];
@@ -1271,18 +1302,27 @@ mod tests {
         for x in 0..5 {
             for y in 0..5 {
                 let expect = given.contains(&(x, y));
-                assert_eq!(eats(5, 4 - x, 4 - y), expect, "{x} -> {y}");
+                assert_eq!(eats(5, 2, 4 - x, 4 - y), expect, "{x} -> {y}");
+            }
+        }
+        // Four colors: a -> b -> c -> d -> a, while a and c, and b and d, ignore each other.
+        let four = [(0, 1), (1, 2), (2, 3), (3, 0)];
+        for x in 0..4 {
+            for y in 0..4 {
+                assert_eq!(eats(4, 1, 3 - x, 3 - y), four.contains(&(x, y)), "{x} -> {y}");
             }
         }
         for n in SPECIES_OPTIONS {
-            for a in 0..n {
-                let eaten = (0..n).filter(|&b| eats(n, a, b)).count();
-                assert_eq!(eaten, (n - 1) / 2, "n = {n}");
-                assert!(!eats(n, a, a));
-                for b in 0..n {
-                    assert!(!(eats(n, a, b) && eats(n, b, a)), "n = {n}: {a} and {b}");
-                    if a != b {
-                        assert!(eats(n, a, b) || eats(n, b, a), "n = {n}: {a} and {b}");
+            for reach in 1..=max_reach(n) {
+                for a in 0..n {
+                    let eaten = (0..n).filter(|&b| eats(n, reach, a, b)).count();
+                    assert_eq!(eaten, reach, "n = {n} reach {reach}");
+                    assert!(!eats(n, reach, a, a));
+                    for b in 0..n {
+                        assert!(!(eats(n, reach, a, b) && eats(n, reach, b, a)), "n = {n}: {a} and {b}");
+                        if reach == max_reach(n) && n % 2 == 1 && a != b {
+                            assert!(eats(n, reach, a, b) || eats(n, reach, b, a), "n = {n}: {a} and {b}");
+                        }
                     }
                 }
             }
@@ -1291,7 +1331,10 @@ mod tests {
 
     #[test]
     fn many_species_threshold_matches_naive_reference() {
-        let cases: [(usize, &[usize], Neighborhood, u32, bool); 9] = [
+        let cases: [(usize, &[usize], Neighborhood, u32, bool); 12] = [
+            (4, &[6, 5, 4], Neighborhood::All, 5, true),
+            (6, &[5, 4, 4, 3], Neighborhood::FacesAndEdges, 3, false),
+            (10, &[6, 5, 4], Neighborhood::All, 9, true),
             (5, &[7, 5, 6], Neighborhood::All, 9, true),
             (5, &[6, 4, 5, 3], Neighborhood::Faces, 2, false),
             (7, &[5, 4, 4, 3], Neighborhood::All, 25, true),
@@ -1302,17 +1345,25 @@ mod tests {
             (11, &[5, 4, 3, 3], Neighborhood::FacesAndEdges, 7, true),
             (5, &[9, 3, 2, 3, 2], Neighborhood::All, 30, true),
         ];
-        for (n, sizes, nbr, limit, wrap, team) in
-            cases.into_iter().flat_map(|c| [(c, true), (c, false)]).map(|(c, t)| (c.0, c.1, c.2, c.3, c.4, t))
-        {
+        let reaches = |n: usize| [1, max_reach(n)];
+        for (n, sizes, nbr, limit, wrap, team, reach) in cases.into_iter().flat_map(|c| {
+            let mut all = Vec::new();
+            for r in reaches(c.0) {
+                for t in [true, false] {
+                    all.push((c.0, c.1, c.2, c.3, c.4, t, r));
+                }
+            }
+            all
+        }) {
             let mut world = World::with_species(sizes, nbr, 777, n).unwrap();
             world.set_wrap(wrap);
             world.set_team(team);
+            world.set_reach(reach);
             for step in 0..4 {
                 let before = snapshot(&world);
                 let expect = naive_many_step(&world, &before, limit, team);
                 world.step(Rule::Threshold { min_neighbors: limit });
-                assert_eq!(snapshot(&world), expect, "n {n} {sizes:?} {nbr:?} team {team} step {step}");
+                assert_eq!(snapshot(&world), expect, "n {n} {sizes:?} {nbr:?} team {team} reach {reach} step {step}");
             }
             let mut brute = [0u32; MAX_SPECIES];
             for v in snapshot(&world) {
@@ -1344,11 +1395,13 @@ mod tests {
     #[test]
     fn many_species_random_rule_converts_with_the_expected_probability() {
         // A cell converts into predator `p` with probability `(neighbors holding p) / N * win`.
-        for (n, team) in [5, 7, 11].into_iter().flat_map(|n| [(n, true), (n, false)]) {
+        let combos = [(5, 1), (5, 2), (6, 2), (7, 2), (8, 1), (8, 3), (11, 4), (11, 5)];
+        for (n, reach, team) in combos.into_iter().flat_map(|(n, r)| [(n, r, true), (n, r, false)]) {
             for neighborhood in [Neighborhood::All, Neighborhood::Faces] {
                 let mut base = World::with_species(&[9, 7, 6, 5], neighborhood, 5, n).unwrap();
                 base.set_wrap(true);
                 base.set_team(team);
+                base.set_reach(reach);
                 let win = 0.5f64;
                 let before = snapshot(&base);
                 let sizes = base.sizes().to_vec();
@@ -1394,14 +1447,14 @@ mod tests {
                             mul *= sizes[d];
                         }
                         let other = before[idx] as usize;
-                        if eats(n, other, me as usize) {
+                        if eats(n, reach, other, me as usize) {
                             counts[other] += 1;
                         }
                     }
                     if !team {
                         // Only the strongest predator, the nearest one on a tie, keeps its count.
                         let mut best = None;
-                        for j in 1..=predator_count(n) {
+                        for j in 1..=reach {
                             let sp = (me as usize + j) % n;
                             if best.is_none_or(|b: usize| counts[sp] > counts[b]) {
                                 best = Some(sp);
@@ -1436,12 +1489,12 @@ mod tests {
                 let tolerance = 5.0 * (variance / trials as f64).sqrt() + 1.0;
                 assert!(
                     (sum_obs - sum_exp).abs() < tolerance,
-                    "n {n} team {team} {neighborhood:?}: {sum_obs} vs {sum_exp}"
+                    "n {n} reach {reach} team {team} {neighborhood:?}: {sum_obs} vs {sum_exp}"
                 );
                 // Conversions only ever go to a species that eats the old one.
                 for (k, &me) in before.iter().enumerate() {
                     for sp in 0..n {
-                        if !eats(n, sp, me as usize) {
+                        if !eats(n, reach, sp, me as usize) {
                             assert_eq!(observed[k * n + sp], 0.0, "cell {k} {me} -> {sp}");
                         }
                     }
@@ -1482,8 +1535,8 @@ mod tests {
             assert!(other.unpack(&packed));
             assert_eq!(snapshot(&other), before);
             assert_eq!(other.counts(), w.counts());
-            if n < 16 {
-                // A 4-bit field holding a value of at least `n` is invalid.
+            if n != 4 {
+                // A field holding a value of at least `n` is invalid. With 4 colors every 2-bit value is fine.
                 let mut bad = packed.clone();
                 bad[0] = (bad[0] & 0xF0) | 0x0F;
                 assert!(!other.unpack(&bad), "n {n}");
@@ -1493,9 +1546,39 @@ mod tests {
 
     #[test]
     fn species_count_is_validated_and_limits_the_cell_cap() {
-        assert!(matches!(World::with_species(&[3, 3, 3], Neighborhood::Faces, 1, 4), Err(WorldError::BadSpecies(_))));
-        assert!(matches!(World::with_species(&[3, 3, 3], Neighborhood::Faces, 1, 13), Err(WorldError::BadSpecies(_))));
+        assert!(matches!(World::with_species(&[3, 3, 3], Neighborhood::Faces, 1, 2), Err(WorldError::BadSpecies(_))));
+        assert!(matches!(World::with_species(&[3, 3, 3], Neighborhood::Faces, 1, 12), Err(WorldError::BadSpecies(_))));
         assert!(max_padded_cells(11) < max_padded_cells(5));
         assert!(max_padded_cells(5) < max_padded_cells(3));
+    }
+
+    #[test]
+    fn reach_is_limited_so_that_no_two_colors_eat_each_other() {
+        for n in SPECIES_OPTIONS {
+            let mut w = World::with_species(&[3, 3, 3], Neighborhood::Faces, 1, n).unwrap();
+            assert_eq!(w.reach(), max_reach(n));
+            w.set_reach(0);
+            assert_eq!(w.reach(), 1);
+            w.set_reach(99);
+            assert_eq!(w.reach(), max_reach(n));
+        }
+        assert_eq!((max_reach(3), max_reach(4), max_reach(8), max_reach(11)), (1, 1, 3, 5));
+    }
+
+    #[test]
+    fn a_smaller_reach_changes_who_eats_whom() {
+        // Eight colors, a cell of color 0 with one color-3 neighbor and nothing else: color 3 eats
+        // color 0 only when each color eats the next 3 colors, not the next 2.
+        let run = |reach: usize| {
+            let mut w = World::with_species(&[5, 5, 5], Neighborhood::Faces, 1, 8).unwrap();
+            w.set_wrap(false);
+            w.set_reach(reach);
+            w.fill_box(&[0, 0, 0], &[4, 4, 4], 0);
+            w.fill_box(&[0, 1, 1], &[0, 1, 1], 3);
+            w.step(Rule::Threshold { min_neighbors: 1 });
+            w.get(&[1, 1, 1])
+        };
+        assert_eq!(run(3), 3);
+        assert_eq!(run(2), 0);
     }
 }
